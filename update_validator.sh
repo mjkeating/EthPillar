@@ -107,6 +107,7 @@ function updateClient(){
     RELEASE_DATA=$(PYTHONPATH="${BASE_DIR}" python3 -m deploy.common release_info "$_client_lower" "$_target_tag" "${_network_args[@]}")
     TAG=$(echo "$RELEASE_DATA" | jq -r .version)
 
+    local _updated=0
     case "$CLIENT" in
       Lighthouse)
         BINARIES_URL=$(echo "$RELEASE_DATA" | jq -r '.download_urls[0]')
@@ -118,6 +119,7 @@ function updateClient(){
         test -f "$VALIDATOR_SVC" && stopValidatorStackForUpdate
         PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "lighthouse" "$EXEC_PATH" "binary" 0
         startValidatorStackAfterUpdate
+        _updated=1
         ;;
       Lodestar)
         # Bundled Node.js 26 needs libatomic.so.1. Install before replacing a working binary.
@@ -132,6 +134,7 @@ function updateClient(){
         test -f "$VALIDATOR_SVC" && stopValidatorStackForUpdate
         PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "lodestar" "$EXEC_PATH" "binary" 0 --binary-name "lodestar"
         startValidatorStackAfterUpdate
+        _updated=1
         ;;
       Teku)
         updateJRE 25 || error "❌ JDK 25 is required by Teku but could not be installed. Aborting update; Teku was left untouched."
@@ -147,6 +150,7 @@ function updateClient(){
         PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "teku" "$DEST_DIR" "directory" 1
         promoteTekuEpbsFlags
         startValidatorStackAfterUpdate
+        _updated=1
         ;;
       Nimbus)
         BINARIES_URL=$(echo "$RELEASE_DATA" | jq -r '.download_urls[0]')
@@ -158,6 +162,7 @@ function updateClient(){
         test -f "$VALIDATOR_SVC" && stopValidatorStackForUpdate
         PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "nimbus" "$VC_EXEC_PATH" "binary" 1 --binary-name "nimbus_validator_client"
         startValidatorStackAfterUpdate
+        _updated=1
         ;;
       Prysm)
         cd "$HOME" || true
@@ -169,11 +174,15 @@ function updateClient(){
         sudo mkdir -p "$(dirname "$VC_EXEC_PATH")"
         PYTHONPATH="${BASE_DIR}" python3 -c "from deploy.common import install_system_binary; install_system_binary('$(pwd)/validator', '${VC_EXEC_PATH}')"
         startValidatorStackAfterUpdate
+        _updated=1
         ;;
       *)
         error "❌ Unsupported validator client '$CLIENT'."
         ;;
     esac
+    if [[ "$_updated" -eq 1 ]]; then
+        refreshClientDashboards validator
+    fi
     true
 }
 

@@ -3762,6 +3762,32 @@ ensure_host_runtime_packages() {
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
 }
 
+# Re-download Grafana dashboards for the EL, CL, or VC that was just updated.
+# No-op when Prometheus and Grafana provisioning paths are both absent.
+# Download failures warn and return 0 so the client update is not failed.
+# ETHPILLAR_PROMETHEUS_YML and ETHPILLAR_GRAFANA_DASHBOARDS override the
+# production paths (tests).
+refreshClientDashboards() {
+    local role="${1:-}"
+    local prometheus_yml="${ETHPILLAR_PROMETHEUS_YML:-/etc/prometheus/prometheus.yml}"
+    local grafana_dash="${ETHPILLAR_GRAFANA_DASHBOARDS:-/etc/grafana/provisioning/dashboards}"
+    if [[ ! -f "$prometheus_yml" && ! -d "$grafana_dash" ]]; then
+        return 0
+    fi
+    local py="${ETHPILLAR_PYTHON:-python3}"
+    local exec_unit="${EXEC_SERVICE_FILE:-/etc/systemd/system/execution.service}"
+    local consensus_unit="${CONSENSUS_SERVICE_FILE:-/etc/systemd/system/consensus.service}"
+    local validator_unit="${VALIDATOR_SERVICE_FILE:-/etc/systemd/system/validator.service}"
+    PYTHONPATH="${BASE_DIR}${PYTHONPATH:+:$PYTHONPATH}" "$py" -m manage.client_monitoring refresh-dashboards \
+        --role "$role" \
+        --grafana-dashboards "$grafana_dash" \
+        --execution-unit "$exec_unit" \
+        --consensus-unit "$consensus_unit" \
+        --validator-unit "$validator_unit" \
+        --restart || true
+    return 0
+}
+
 # Shared yes/no + version selection prompt used by all update scripts
 promptYesNo() {
     local client_name="${1:-${CLIENT:-${EL:-Client}}}"

@@ -3762,13 +3762,34 @@ ensure_host_runtime_packages() {
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
 }
 
-# Re-download Grafana dashboards for the EL, CL, or VC that was just updated.
-# No-op when Prometheus and Grafana provisioning paths are both absent.
-# Download failures warn and return 0 so the client update is not failed.
+# True when a consensus update also replaces the validator binary.
+# Lighthouse, Lodestar, and Teku ship one binary (Teku: one install directory)
+# for the beacon node and the validator client. Nimbus and Prysm install a
+# separate validator binary, so a consensus update does not replace it.
+# Optional args: client name, installed VC name. Defaults are $CLIENT and
+# getValidatorClient. Names compare case-insensitively.
+consensusUpdateReplacesValidatorBinary() {
+    local client="${1:-${CLIENT:-}}"
+    local vc=""
+    case "$client" in
+        Lighthouse|Lodestar|Teku) ;;
+        *) return 1 ;;
+    esac
+    if [[ $# -ge 2 ]]; then
+        vc="$2"
+    else
+        vc=$(getValidatorClient || true)
+    fi
+    [[ -n "$vc" && "${vc,,}" == "${client,,}" ]]
+}
+
+# Re-download Grafana dashboards for the EL, CL, or VC roles just updated.
+# Pass consensus and validator together when they share a binary so Grafana
+# restarts once. No-op when Prometheus and Grafana provisioning paths are both
+# absent. Download failures warn and return 0 so the client update is not failed.
 # ETHPILLAR_PROMETHEUS_YML and ETHPILLAR_GRAFANA_DASHBOARDS override the
 # production paths (tests).
 refreshClientDashboards() {
-    local role="${1:-}"
     local prometheus_yml="${ETHPILLAR_PROMETHEUS_YML:-/etc/prometheus/prometheus.yml}"
     local grafana_dash="${ETHPILLAR_GRAFANA_DASHBOARDS:-/etc/grafana/provisioning/dashboards}"
     if [[ ! -f "$prometheus_yml" && ! -d "$grafana_dash" ]]; then
@@ -3778,8 +3799,13 @@ refreshClientDashboards() {
     local exec_unit="${EXEC_SERVICE_FILE:-/etc/systemd/system/execution.service}"
     local consensus_unit="${CONSENSUS_SERVICE_FILE:-/etc/systemd/system/consensus.service}"
     local validator_unit="${VALIDATOR_SERVICE_FILE:-/etc/systemd/system/validator.service}"
+    local role
+    local -a role_args=()
+    for role in "$@"; do
+        role_args+=(--role "$role")
+    done
     PYTHONPATH="${BASE_DIR}${PYTHONPATH:+:$PYTHONPATH}" "$py" -m manage.client_monitoring refresh-dashboards \
-        --role "$role" \
+        "${role_args[@]}" \
         --grafana-dashboards "$grafana_dash" \
         --execution-unit "$exec_unit" \
         --consensus-unit "$consensus_unit" \

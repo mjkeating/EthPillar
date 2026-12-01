@@ -30,9 +30,10 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from manage.grafana import (
     DEFAULT_GRAFANA_DASHBOARDS,
-    download_grafana_dashboard,
+    fetch_grafana_dashboard,
     read_privileged_text,
     remove_privileged_file,
+    replace_privileged_file,
     write_privileged_file,
 )
 
@@ -789,10 +790,12 @@ def provision_client_dashboards(
 ) -> Tuple[int, Tuple[str, ...]]:
     """Download and rewrite client Grafana dashboards into *dashboards_dir*.
 
-    Also deletes leftover Prysm boards (``prysm_small.json``, ``prysm_big.json``)
-    so Grafana stops serving them, unless *cleanup_obsolete* is false. File
-    provisioning polls the directory and drops a dashboard only after its JSON
-    file is gone.
+    The download is parsed in memory and the rewritten JSON is written once.
+    Invalid JSON warns and leaves any existing file untouched. Bytes that
+    already match the rewrite are left in place. Also deletes leftover Prysm
+    boards (``prysm_small.json``, ``prysm_big.json``) so Grafana stops serving
+    them, unless *cleanup_obsolete* is false. File provisioning polls the
+    directory and drops a dashboard only after its JSON file is gone.
 
     Args:
         dashboards_dir: Grafana file-provisioning directory.
@@ -802,7 +805,8 @@ def provision_client_dashboards(
             remove another client's dashboard files.
 
     Returns:
-        Count of dashboard files written, and obsolete filenames removed.
+        Count of dashboard files whose bytes changed, and obsolete filenames
+        removed. A file left unchanged is not counted.
 
     Raises:
         PermissionError: When the provisioning directory is not writable.
@@ -813,15 +817,13 @@ def provision_client_dashboards(
         url = spec.url or grafana_download_url(spec.grafana_id or 0)
         dest = dashboards_dir / spec.filename
         try:
-            download_grafana_dashboard(dest, url)
-            raw = read_privileged_text(dest)
-            if not raw:
+            # Parse before touching disk so an HTML 200 (captive portal, proxy)
+            # cannot replace a working board.
+            payload = json.loads(fetch_grafana_dashboard(url))
+            rendered = json.dumps(rewrite_dashboard(payload, spec), indent=2) + "\n"
+            if read_privileged_text(dest) == rendered:
                 continue
-            payload = json.loads(raw)
-            write_privileged_file(
-                dest,
-                json.dumps(rewrite_dashboard(payload, spec), indent=2) + "\n",
-            )
+            replace_privileged_file(dest, rendered)
             written += 1
         except PermissionError:
             raise
@@ -907,7 +909,8 @@ def refresh_client_dashboards(
         execution_unit: Path to ``execution.service``.
         consensus_unit: Path to ``consensus.service``.
         validator_unit: Path to ``validator.service``.
-        restart: Restart grafana-server when a dashboard file is written.
+        restart: Restart grafana-server when a dashboard file's bytes change.
+            Identical content is not a write and does not restart Grafana.
 
     Returns:
         Dict with ``role``, ``client`` (catalog key, or empty), ``dashboards``
@@ -1045,7 +1048,13 @@ def main(argv: Optional[list] = None) -> int:
         "refresh-dashboards",
         help="Re-download Grafana dashboards for one updated EL, CL, or VC",
     )
-    refresh.add_argument("--role", required=True, choices=CLIENT_ROLES)
+    refresh.add_argument(
+        "--role",
+        action="append",
+        required=True,
+        choices=CLIENT_ROLES,
+        help="Role to refresh. Repeat when one binary serves consensus and validator.",
+    )
     refresh.add_argument("--grafana-dashboards", type=Path, default=DEFAULT_GRAFANA_DASHBOARDS)
     refresh.add_argument("--execution-unit", type=Path, default=DEFAULT_EXECUTION_UNIT)
     refresh.add_argument("--consensus-unit", type=Path, default=DEFAULT_CONSENSUS_UNIT)
@@ -1073,23 +1082,33 @@ def main(argv: Optional[list] = None) -> int:
         return 0
     if args.cmd == "refresh-dashboards":
         # Always exit 0: the client binary update already succeeded.
+        # Several roles share one Grafana restart so a shared binary does not
+        # bounce grafana-server once per role.
+        messages: List[str] = []
+        written = 0
         try:
-            refreshed = refresh_client_dashboards(
-                role=args.role,
-                grafana_dashboards=args.grafana_dashboards,
-                execution_unit=args.execution_unit,
-                consensus_unit=args.consensus_unit,
-                validator_unit=args.validator_unit,
-                restart=args.restart,
-            )
+            for role in args.role:
+                refreshed = refresh_client_dashboards(
+                    role=role,
+                    grafana_dashboards=args.grafana_dashboards,
+                    execution_unit=args.execution_unit,
+                    consensus_unit=args.consensus_unit,
+                    validator_unit=args.validator_unit,
+                    restart=False,
+                )
+                written += int(refreshed.get("dashboards") or 0)
+                message = _refresh_message(refreshed)
+                if message:
+                    messages.append(message)
+            if args.restart and written:
+                _try_restart("grafana-server")
         except Exception as exc:  # noqa: BLE001 — do not fail the client update
             print(
                 f"Warning: Grafana dashboard refresh failed: {exc}",
                 file=sys.stderr,
             )
             return 0
-        message = _refresh_message(refreshed)
-        if message:
+        for message in messages:
             print(message)
         return 0
     return 1

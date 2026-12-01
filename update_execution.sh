@@ -190,8 +190,8 @@ function updateClient(){
 		# install_system_binary will move and configure the binary at the full exec path
 		PYTHONPATH="${BASE_DIR}" python3 -c "from deploy.common import install_system_binary; install_system_binary('${FILENAME}', '${EXEC_PATH}')"
 		sudo systemctl start execution
-		rm -f "$FILENAME"
 		_rc=$?
+		rm -f "$FILENAME"
 		_updated=1
 	    ;;
 	esac

@@ -313,21 +313,18 @@ def test_provision_prysm_dashboard_replaces_obsolete_files(tmp_path: Path, monke
     (dash / "geth_dashboard.json").write_text("{}\n", encoding="utf-8")
     seen = {}
 
-    def fake_download(dest: Path, url: str) -> None:
+    def fake_fetch(url: str) -> bytes:
         seen["url"] = url
-        dest.write_text(
-            json.dumps(
-                {
-                    "apiVersion": "dashboard.grafana.app/v2",
-                    "kind": "Dashboard",
-                    "metadata": {"name": "prysm-beacon-node"},
-                    "spec": {"title": "Beacon node"},
-                }
-            ),
-            encoding="utf-8",
-        )
+        return json.dumps(
+            {
+                "apiVersion": "dashboard.grafana.app/v2",
+                "kind": "Dashboard",
+                "metadata": {"name": "prysm-beacon-node"},
+                "spec": {"title": "Beacon node"},
+            }
+        ).encode("utf-8")
 
-    monkeypatch.setattr("manage.client_monitoring.download_grafana_dashboard", fake_download)
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", fake_fetch)
     clients = detect_clients(None, "ExecStart=/usr/local/bin/prysm-beacon-chain --monitoring-port=8080\n", None)
     written, removed = provision_client_dashboards(dash, clients)
     assert written == 1
@@ -347,10 +344,10 @@ def test_provision_prysm_validator_only_removes_obsolete_dashboards(tmp_path: Pa
     (dash / "prysm_small.json").write_text("{}\n", encoding="utf-8")
     (dash / "prysm_big.json").write_text("{}\n", encoding="utf-8")
 
-    def fail_download(dest: Path, url: str) -> None:
+    def fail_download(url: str) -> None:
         raise AssertionError(f"validator client should not download a dashboard ({url})")
 
-    monkeypatch.setattr("manage.client_monitoring.download_grafana_dashboard", fail_download)
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", fail_download)
     clients = detect_clients(None, None, "ExecStart=/usr/local/bin/prysm-validator --monitoring-port=8081\n")
     written, removed = provision_client_dashboards(dash, clients)
     assert written == 0
@@ -392,20 +389,17 @@ def _patch_dashboard_download(monkeypatch, seen):
     def fake_rev(dashboard_id: int) -> str:
         return f"https://grafana.example/{int(dashboard_id)}"
 
-    def fake_download(dest: Path, url: str) -> None:
-        seen.append((dest.name, url))
-        dest.write_text(
-            json.dumps(
-                {
-                    "title": "upstream",
-                    "panels": [{"datasource": "${DS_PROMETHEUS}", "expr": "up"}],
-                }
-            ),
-            encoding="utf-8",
-        )
+    def fake_fetch(url: str) -> bytes:
+        seen.append(url)
+        return json.dumps(
+            {
+                "title": "upstream",
+                "panels": [{"datasource": "${DS_PROMETHEUS}", "expr": "up"}],
+            }
+        ).encode("utf-8")
 
     monkeypatch.setattr("manage.client_monitoring.grafana_download_url", fake_rev)
-    monkeypatch.setattr("manage.client_monitoring.download_grafana_dashboard", fake_download)
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", fake_fetch)
 
 
 def _role_units(tmp_path: Path, role: str, text: str):
@@ -463,14 +457,13 @@ def test_refresh_writes_only_the_updated_clients_dashboards(
         return
     assert result["skipped"] == ""
     assert result["dashboards"] == len(filenames)
-    assert tuple(name for name, _url in seen) == filenames
-    for spec, (name, url) in zip(detected[0][0].dashboards, seen):
-        assert name == spec.filename
-        if spec.url:
-            assert url == spec.url
-        else:
-            assert url == f"https://grafana.example/{spec.grafana_id}"
-        payload = json.loads((dash / name).read_text(encoding="utf-8"))
+    expected_urls = [
+        spec.url or f"https://grafana.example/{spec.grafana_id}"
+        for spec in detected[0][0].dashboards
+    ]
+    assert seen == expected_urls
+    for spec in detected[0][0].dashboards:
+        payload = json.loads((dash / spec.filename).read_text(encoding="utf-8"))
         assert payload["panels"][0]["datasource"] == "Prometheus"
         if spec.title:
             assert payload["title"] == spec.title
@@ -480,10 +473,10 @@ def test_refresh_noop_when_monitoring_is_absent(tmp_path: Path, monkeypatch):
     unit = tmp_path / "execution.service"
     unit.write_text("ExecStart=/usr/local/bin/reth node\n", encoding="utf-8")
 
-    def fail_download(dest: Path, url: str) -> None:
+    def fail_download(url: str) -> None:
         raise AssertionError(f"must not download when monitoring is absent ({url})")
 
-    monkeypatch.setattr("manage.client_monitoring.download_grafana_dashboard", fail_download)
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", fail_download)
     result = refresh_client_dashboards(
         "execution",
         grafana_dashboards=tmp_path / "missing-dashboards",
@@ -498,10 +491,10 @@ def test_refresh_noop_when_role_unit_has_no_client(tmp_path: Path, monkeypatch):
     dash = tmp_path / "dashboards"
     dash.mkdir()
 
-    def fail_download(dest: Path, url: str) -> None:
+    def fail_download(url: str) -> None:
         raise AssertionError(url)
 
-    monkeypatch.setattr("manage.client_monitoring.download_grafana_dashboard", fail_download)
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", fail_download)
     unit = tmp_path / "consensus.service"
     result = refresh_client_dashboards("consensus", grafana_dashboards=dash, consensus_unit=unit)
     assert result["skipped"] == "no-client"
@@ -516,10 +509,10 @@ def test_refresh_download_failure_warns_and_does_not_raise(tmp_path: Path, monke
     unit = tmp_path / "consensus.service"
     unit.write_text("ExecStart=/usr/local/bin/lodestar beacon\n", encoding="utf-8")
 
-    def fail_download(dest: Path, url: str) -> None:
+    def fail_download(url: str) -> None:
         raise RuntimeError("network down")
 
-    monkeypatch.setattr("manage.client_monitoring.download_grafana_dashboard", fail_download)
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", fail_download)
     calls = []
     monkeypatch.setattr(
         "manage.client_monitoring.subprocess.run",
@@ -546,10 +539,10 @@ def test_refresh_permission_error_warns_and_does_not_raise(tmp_path: Path, monke
     unit = tmp_path / "execution.service"
     unit.write_text("ExecStart=/usr/local/bin/nethermind/nethermind\n", encoding="utf-8")
 
-    def fail_download(dest: Path, url: str) -> None:
+    def fail_download(url: str) -> None:
         raise PermissionError("read-only provisioning dir")
 
-    monkeypatch.setattr("manage.client_monitoring.download_grafana_dashboard", fail_download)
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", fail_download)
     result = refresh_client_dashboards("execution", grafana_dashboards=dash, execution_unit=unit)
     assert result["client"] == "nethermind"
     assert result["dashboards"] == 0
@@ -603,15 +596,14 @@ def test_refresh_partial_download_keeps_written_boards(tmp_path: Path, monkeypat
     unit = tmp_path / "consensus.service"
     unit.write_text("ExecStart=/usr/local/bin/lighthouse bn\n", encoding="utf-8")
 
-    def flaky(dest: Path, url: str) -> None:
-        if dest.name == "lighthouse_validator_monitor.json":
+    def flaky(url: str) -> bytes:
+        if url.endswith("ValidatorMonitor.json"):
             raise RuntimeError("second board failed")
-        dest.write_text(
-            json.dumps({"title": "upstream", "panels": [{"datasource": "${DS_PROMETHEUS}"}]}),
-            encoding="utf-8",
-        )
+        return json.dumps(
+            {"title": "upstream", "panels": [{"datasource": "${DS_PROMETHEUS}"}]}
+        ).encode("utf-8")
 
-    monkeypatch.setattr("manage.client_monitoring.download_grafana_dashboard", flaky)
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", flaky)
     result = refresh_client_dashboards("consensus", grafana_dashboards=dash, consensus_unit=unit)
     assert result["dashboards"] == 1
     assert result["files"] == ["lighthouse_summary.json", "lighthouse_validator_monitor.json"]
@@ -641,10 +633,10 @@ def test_refresh_cli_prints_success_and_survives_failure(tmp_path: Path, monkeyp
     out = capsys.readouterr().out
     assert "Grafana: refreshed execution client reth dashboard(s): reth_dashboard.json" in out
 
-    def fail_download(dest: Path, url: str) -> None:
+    def fail_download(url: str) -> None:
         raise RuntimeError("offline")
 
-    monkeypatch.setattr("manage.client_monitoring.download_grafana_dashboard", fail_download)
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", fail_download)
     rc = main(
         [
             "refresh-dashboards",
@@ -715,7 +707,13 @@ def test_provision_client_monitoring_still_writes_every_detected_client(tmp_path
     assert result["clients"] == ["reth", "lighthouse", "lodestar_validator"]
     assert result["dashboards"] == 4
     assert result["removed"] == ["prysm_small.json", "prysm_big.json"]
-    assert [name for name, _url in seen] == [
+    found = detect_clients(
+        units["execution"].read_text(encoding="utf-8"),
+        units["consensus"].read_text(encoding="utf-8"),
+        units["validator"].read_text(encoding="utf-8"),
+    )
+    assert seen == [spec.url for client, _port in found for spec in client.dashboards]
+    assert [spec.filename for client, _port in found for spec in client.dashboards] == [
         "reth_dashboard.json",
         "lighthouse_summary.json",
         "lighthouse_validator_monitor.json",
@@ -728,3 +726,133 @@ def test_provision_client_monitoring_still_writes_every_detected_client(tmp_path
     assert "job_name: 'lodestar_validator'" in text
     assert not (dash / "prysm_small.json").exists()
     assert (dash / "lodestar_summary.json").is_file()
+
+
+def test_html_dashboard_body_leaves_existing_board(tmp_path: Path, monkeypatch, capsys):
+    """A captive-portal HTML 200 must not replace a working dashboard file."""
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    board = dash / "reth_dashboard.json"
+    original = '{"title":"working-board"}\n'
+    board.write_text(original, encoding="utf-8")
+
+    def html(_url: str) -> bytes:
+        return b"<html><title>login</title>captive portal</html>"
+
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", html)
+    clients = detect_clients("ExecStart=/usr/local/bin/reth node\n", None, None)
+    written, removed = provision_client_dashboards(dash, clients, cleanup_obsolete=False)
+    assert written == 0
+    assert removed == ()
+    assert board.read_text(encoding="utf-8") == original
+    err = capsys.readouterr().err
+    assert "Warning: client dashboard reth_dashboard.json failed:" in err
+    assert not (dash / "reth_dashboard.json.tmp").exists()
+
+
+def test_refresh_skips_restart_when_dashboard_bytes_match(tmp_path: Path, monkeypatch):
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    unit = tmp_path / "execution.service"
+    unit.write_text("ExecStart=/usr/local/bin/reth node\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        "manage.client_monitoring.subprocess.run",
+        lambda cmd, **kwargs: calls.append(list(cmd)),
+    )
+    _patch_dashboard_download(monkeypatch, [])
+    first = refresh_client_dashboards(
+        "execution",
+        grafana_dashboards=dash,
+        execution_unit=unit,
+        restart=True,
+    )
+    assert first["dashboards"] == 1
+    assert calls == [["sudo", "systemctl", "try-restart", "grafana-server"]]
+    written = (dash / "reth_dashboard.json").read_text(encoding="utf-8")
+    calls.clear()
+    second = refresh_client_dashboards(
+        "execution",
+        grafana_dashboards=dash,
+        execution_unit=unit,
+        restart=True,
+    )
+    assert second["dashboards"] == 0
+    assert calls == []
+    assert (dash / "reth_dashboard.json").read_text(encoding="utf-8") == written
+
+
+def test_shared_lighthouse_refresh_restarts_grafana_once(tmp_path: Path, monkeypatch, capsys):
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    consensus = tmp_path / "consensus.service"
+    validator = tmp_path / "validator.service"
+    consensus.write_text("ExecStart=/usr/local/bin/lighthouse bn\n", encoding="utf-8")
+    validator.write_text("ExecStart=/usr/local/bin/lighthouse vc\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        "manage.client_monitoring.subprocess.run",
+        lambda cmd, **kwargs: calls.append(list(cmd)),
+    )
+    _patch_dashboard_download(monkeypatch, [])
+    rc = main(
+        [
+            "refresh-dashboards",
+            "--role",
+            "consensus",
+            "--role",
+            "validator",
+            "--grafana-dashboards",
+            str(dash),
+            "--consensus-unit",
+            str(consensus),
+            "--validator-unit",
+            str(validator),
+            "--restart",
+        ]
+    )
+    assert rc == 0
+    assert (dash / "lighthouse_summary.json").is_file()
+    assert (dash / "lighthouse_validator_monitor.json").is_file()
+    assert (dash / "lighthouse_validator_client.json").is_file()
+    assert calls == [["sudo", "systemctl", "try-restart", "grafana-server"]]
+    out = capsys.readouterr().out
+    assert "lighthouse-bn" in out
+    assert "lighthouse-vc" in out
+    assert "lighthouse_validator_client.json" in out
+
+
+def test_shared_lodestar_refresh_writes_one_board_and_restarts_once(tmp_path: Path, monkeypatch):
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    consensus = tmp_path / "consensus.service"
+    validator = tmp_path / "validator.service"
+    consensus.write_text("ExecStart=/usr/local/bin/lodestar beacon\n", encoding="utf-8")
+    validator.write_text("ExecStart=/usr/local/bin/lodestar validator\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        "manage.client_monitoring.subprocess.run",
+        lambda cmd, **kwargs: calls.append(list(cmd)),
+    )
+    _patch_dashboard_download(monkeypatch, [])
+    args = [
+        "refresh-dashboards",
+        "--role",
+        "consensus",
+        "--role",
+        "validator",
+        "--grafana-dashboards",
+        str(dash),
+        "--consensus-unit",
+        str(consensus),
+        "--validator-unit",
+        str(validator),
+        "--restart",
+    ]
+    assert main(args) == 0
+    assert calls == [["sudo", "systemctl", "try-restart", "grafana-server"]]
+    assert (dash / "lodestar_summary.json").is_file()
+    assert not (dash / "lighthouse_validator_client.json").exists()
+    calls.clear()
+    assert main(args) == 0
+    assert calls == []

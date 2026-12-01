@@ -209,7 +209,13 @@ function updateClient(){
 	    ;;
 	esac
 	if [[ "$_updated" -eq 1 ]]; then
-		refreshClientDashboards consensus
+		# Lighthouse, Lodestar, and Teku use one binary for BN and VC.
+		# Pass both roles so Grafana restarts once. Nimbus and Prysm do not.
+		if consensusUpdateReplacesValidatorBinary; then
+			refreshClientDashboards consensus validator
+		else
+			refreshClientDashboards consensus
+		fi
 	fi
 	true
 }

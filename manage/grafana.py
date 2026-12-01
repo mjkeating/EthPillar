@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import urllib.request
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Callable, List, Optional, Union
 
 import requests
 
@@ -331,16 +333,18 @@ def ensure_prometheus_datasource_uid(datasources_yml: Path) -> bool:
     return False
 
 
-def download_grafana_dashboard(dest: Path, url: str) -> None:
-    """Download a Grafana dashboard JSON to ``dest``.
+def fetch_grafana_dashboard(url: str) -> bytes:
+    """Download a Grafana dashboard body into memory.
 
     Dashboards hosted on GitHub (``raw.githubusercontent.com``, gist raw URLs)
     retry timeouts, connection errors, HTTP 429, and HTTP 5xx. Other hosts,
-    including grafana.com, stay a single attempt.
+    including grafana.com, stay a single attempt. Nothing is written to disk.
 
     Args:
-        dest: Local path to write the JSON file.
         url: HTTP URL of the dashboard JSON.
+
+    Returns:
+        Response body.
 
     Raises:
         RuntimeError: When the download fails or returns an empty body.
@@ -360,4 +364,107 @@ def download_grafana_dashboard(dest: Path, url: str) -> None:
             data = resp.read()
     if not data:
         raise RuntimeError(f"Empty response downloading Grafana dashboard from {url}")
-    write_privileged_file(dest, data)
+    return data
+
+
+def replace_privileged_file(path: Path, data: Union[str, bytes]) -> None:
+    """Replace ``path`` only after ``data`` is fully written to a temp file.
+
+    ``os.replace`` (or ``sudo mv`` in the same directory) is atomic, so a
+    failed download cannot truncate an existing board.
+
+    Args:
+        path: Destination file.
+        data: Text or bytes to write (text is encoded as UTF-8).
+
+    Raises:
+        PermissionError: When neither a direct replace nor sudo can update ``path``.
+    """
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        finalize_grafana_provisioned_file(path)
+        return
+    except PermissionError:
+        pass
+
+    fd, tmp_name = tempfile.mkstemp(prefix="ethpillar-grafana-")
+    staged = Path(tmp_name)
+    dest_tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        subprocess.run(["sudo", "mkdir", "-p", str(path.parent)], check=True)
+        subprocess.run(["sudo", "cp", str(staged), str(dest_tmp)], check=True)
+        subprocess.run(["sudo", "mv", "-f", str(dest_tmp), str(path)], check=True)
+        finalize_grafana_provisioned_file(path)
+    except Exception:
+        subprocess.run(["sudo", "rm", "-f", "--", str(dest_tmp)], check=False)
+        raise
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def write_fetched_grafana_dashboard(
+    dest: Path,
+    url: str,
+    transform: Optional[Callable[[dict], dict]] = None,
+) -> bool:
+    """Fetch dashboard JSON, optionally transform it, and replace ``dest`` if changed.
+
+    The body is parsed in memory. Invalid JSON warns and leaves ``dest``
+    untouched. Identical rewritten bytes are not written.
+
+    Args:
+        dest: Dashboard file to replace.
+        url: HTTP URL of the dashboard JSON.
+        transform: Optional in-place edit of a JSON object before writing.
+
+    Returns:
+        True when the file bytes changed.
+
+    Raises:
+        PermissionError: When ``dest`` cannot be replaced.
+    """
+    try:
+        payload = json.loads(fetch_grafana_dashboard(url))
+        if transform is not None:
+            if not isinstance(payload, dict):
+                raise ValueError("dashboard JSON is not an object")
+            payload = transform(payload)
+        rendered = json.dumps(payload, indent=2) + "\n"
+    except PermissionError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — bad payload must not clobber dest
+        print(f"Warning: Grafana dashboard {dest.name} failed: {exc}", file=sys.stderr)
+        return False
+    if read_privileged_text(dest) == rendered:
+        return False
+    replace_privileged_file(dest, rendered)
+    return True
+
+
+def download_grafana_dashboard(dest: Path, url: str) -> None:
+    """Download a Grafana dashboard JSON to ``dest``.
+
+    Writes the response body as received. Client provisioning validates and
+    rewrites JSON before replacing a board; that path uses
+    :func:`fetch_grafana_dashboard` and :func:`replace_privileged_file`.
+
+    Args:
+        dest: Local path to write the JSON file.
+        url: HTTP URL of the dashboard JSON.
+
+    Raises:
+        RuntimeError: When the download fails or returns an empty body.
+    """
+    write_privileged_file(dest, fetch_grafana_dashboard(url))

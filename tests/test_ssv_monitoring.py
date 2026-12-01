@@ -87,11 +87,10 @@ def test_provision_dashboard_writes_file(tmp_path: Path):
         b'{"name":"pod","query":"label_values(otel_scope_info,pod)"}]}}'
     )
 
-    def _fake_download(dest: Path, url: str = "") -> None:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(payload)
+    def _fake_fetch(url: str = "") -> bytes:
+        return payload
 
-    with patch("manage.ssv_monitoring.download_grafana_dashboard", side_effect=_fake_download):
+    with patch("manage.grafana.fetch_grafana_dashboard", side_effect=_fake_fetch):
         assert provision_ssv_dashboard(dash_dir) is True
         data = json.loads((dash_dir / "ssv_operational.json").read_text(encoding="utf-8"))
         query = data["templating"]["list"][0]["query"]
@@ -123,3 +122,74 @@ def test_rewrite_ssv_dashboard_pod_variable_dict_query():
     assert out["templating"]["list"][0]["query"]["query"] == (
         'label_values(up{job="ssv"}, pod)'
     )
+
+
+def test_refresh_ssv_selects_anchor_or_ssv_board(tmp_path: Path, monkeypatch):
+    from manage.ssv_monitoring import refresh_ssv_dashboards
+
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    seen: list[str] = []
+
+    def fake_fetch(url: str) -> bytes:
+        seen.append(url)
+        return b'{"title":"board","templating":{"list":[{"name":"pod","query":"label_values(otel_scope_info,pod)"}]}}'
+
+    monkeypatch.setattr("manage.grafana.fetch_grafana_dashboard", fake_fetch)
+
+    def fail_scrape(*_args, **_kwargs):
+        raise AssertionError("refresh must not rewrite prometheus scrape jobs")
+
+    monkeypatch.setattr("manage.ssv_monitoring.ensure_ssv_scrape", fail_scrape)
+
+    anchor = refresh_ssv_dashboards(dash, client="anchor")
+    assert anchor["client"] == "anchor"
+    assert anchor["files"] == ["anchor_dash.json"]
+    assert anchor["dashboards"] == 1
+    assert "sigp/anchor" in seen[-1]
+    assert (dash / "anchor_dash.json").is_file()
+    assert not (dash / "ssv_operational.json").exists()
+    anchor_text = (dash / "anchor_dash.json").read_text(encoding="utf-8")
+    assert "otel_scope_info" in anchor_text
+
+    ssv = refresh_ssv_dashboards(dash, client="ssv")
+    assert ssv["client"] == "ssv"
+    assert ssv["files"] == ["ssv_operational.json"]
+    assert "ssvlabs/ssv-stack" in seen[-1]
+    import json
+
+    ssv_query = json.loads((dash / "ssv_operational.json").read_text(encoding="utf-8"))
+    assert ssv_query["templating"]["list"][0]["query"] == 'label_values(up{job="ssv"}, pod)'
+    assert "otel_scope_info" not in (dash / "ssv_operational.json").read_text(encoding="utf-8")
+
+
+def test_refresh_ssv_html_keeps_existing_board(tmp_path: Path, monkeypatch, capsys):
+    from manage.ssv_monitoring import refresh_ssv_dashboards
+
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    board = dash / "ssv_operational.json"
+    original = '{"title":"working"}\n'
+    board.write_text(original, encoding="utf-8")
+
+    def html(_url: str) -> bytes:
+        return b"<html>captive portal</html>"
+
+    monkeypatch.setattr("manage.grafana.fetch_grafana_dashboard", html)
+    result = refresh_ssv_dashboards(dash, client="ssv")
+    assert result["dashboards"] == 0
+    assert board.read_text(encoding="utf-8") == original
+    assert "ssv_operational.json" in capsys.readouterr().err
+
+
+def test_refresh_ssv_noop_when_monitoring_absent(tmp_path: Path, monkeypatch):
+    from manage.ssv_monitoring import refresh_ssv_dashboards
+
+    def fail_fetch(_url: str) -> bytes:
+        raise AssertionError("must not download")
+
+    monkeypatch.setattr("manage.grafana.fetch_grafana_dashboard", fail_fetch)
+    result = refresh_ssv_dashboards(tmp_path / "missing", client="anchor")
+    assert result["skipped"] == "monitoring-absent"
+    assert result["dashboards"] == 0
+    assert result["files"] == []

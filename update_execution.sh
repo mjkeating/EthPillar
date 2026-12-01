@@ -100,7 +100,9 @@ function updateClient(){
 
 	RELEASE_DATA=$(PYTHONPATH="${BASE_DIR}" python3 -m deploy.common release_info "$EL" "$_target_tag")
 	TAG=$(echo "$RELEASE_DATA" | jq -r .version)
-	
+
+	local _updated=0
+	local _rc=0
 	case $EL in
 	  Nethermind)
 		BINARIES_URL=$(echo "$RELEASE_DATA" | jq -r '.download_urls[0]')
@@ -113,6 +115,8 @@ function updateClient(){
 		sudo systemctl stop execution
 		PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "nethermind" "$DEST_DIR" "directory" 0
 		sudo systemctl start execution
+		_rc=$?
+		_updated=1
 		;;
 	  Besu)
 		# Ensure JDK 25 is available BEFORE touching the running client; abort
@@ -131,6 +135,8 @@ function updateClient(){
 		sudo systemctl stop execution
 		PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "besu" "$DEST_DIR" "directory" 1
 		sudo systemctl start execution
+		_rc=$?
+		_updated=1
 		;;
 	  Erigon)
 		BINARIES_URL=$(echo "$RELEASE_DATA" | jq -r '.download_urls[0]')
@@ -142,6 +148,8 @@ function updateClient(){
 		sudo systemctl stop execution
 		PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "erigon" "$EXEC_PATH" "binary" 1
 		sudo systemctl start execution
+		_rc=$?
+		_updated=1
 		;;
 	  Geth)
 		BINARIES_URL=$(echo "$RELEASE_DATA" | jq -r '.download_urls[0]')
@@ -153,6 +161,8 @@ function updateClient(){
 		sudo systemctl stop execution
 		PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "geth" "$EXEC_PATH" "binary" 1
 		sudo systemctl start execution
+		_rc=$?
+		_updated=1
 	    ;;
   	  Reth)
 		BINARIES_URL=$(echo "$RELEASE_DATA" | jq -r '.download_urls[0]')
@@ -164,6 +174,8 @@ function updateClient(){
 		sudo systemctl stop execution
 		PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "reth" "$EXEC_PATH" "binary" 0
 		sudo systemctl start execution
+		_rc=$?
+		_updated=1
 	    ;;
 	  Ethrex)
 		BINARIES_URL=$(echo "$RELEASE_DATA" | jq -r '.download_urls[0]')
@@ -178,9 +190,17 @@ function updateClient(){
 		# install_system_binary will move and configure the binary at the full exec path
 		PYTHONPATH="${BASE_DIR}" python3 -c "from deploy.common import install_system_binary; install_system_binary('${FILENAME}', '${EXEC_PATH}')"
 		sudo systemctl start execution
+		_rc=$?
 		rm -f "$FILENAME"
+		_updated=1
 	    ;;
 	esac
+	# Binary update already finished. A dashboard download failure must not
+	# change this function's exit status (_rc is the last install command).
+	if [[ "$_updated" -eq 1 ]]; then
+		refreshClientDashboards execution
+	fi
+	return "$_rc"
 }
 
 if [[ "${1:-}" == "--auto" ]]; then

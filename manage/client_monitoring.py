@@ -8,6 +8,12 @@ Dashboard sources match eth-docker's Grafana provisioner
 (https://github.com/ethstaker/eth-docker/blob/main/grafana/provision.sh).
 Scrape jobs are written in a marked block inside prometheus.yml so refresh
 replaces EthPillar-managed jobs and leaves hand-edited jobs outside the block.
+
+Client updates (``update_execution.sh``, ``update_consensus.sh``,
+``update_validator.sh``) call ``refresh-dashboards`` for the role that was
+just updated. That path rewrites only that role's boards and is a no-op when
+the Grafana provisioning directory is absent. Install, ``-p``, and CDVN
+migrate still provision every detected client.
 """
 
 from __future__ import annotations
@@ -24,9 +30,10 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from manage.grafana import (
     DEFAULT_GRAFANA_DASHBOARDS,
-    download_grafana_dashboard,
+    fetch_grafana_dashboard,
     read_privileged_text,
     remove_privileged_file,
+    replace_privileged_file,
     write_privileged_file,
 )
 
@@ -34,6 +41,9 @@ DEFAULT_PROMETHEUS_YML = Path("/etc/prometheus/prometheus.yml")
 DEFAULT_EXECUTION_UNIT = Path("/etc/systemd/system/execution.service")
 DEFAULT_CONSENSUS_UNIT = Path("/etc/systemd/system/consensus.service")
 DEFAULT_VALIDATOR_UNIT = Path("/etc/systemd/system/validator.service")
+
+CLIENT_ROLES = ("execution", "consensus", "validator")
+REFRESH_ROLES = CLIENT_ROLES + ("charon", "ssv")
 
 _BLOCK_BEGIN = "# BEGIN ethpillar client scrape jobs\n"
 _BLOCK_END = "# END ethpillar client scrape jobs\n"
@@ -776,47 +786,197 @@ def remove_obsolete_dashboards(dashboards_dir: Path, keep: Iterable[str] = ()) -
 def provision_client_dashboards(
     dashboards_dir: Path,
     clients: Sequence[Tuple[ClientScrape, int]],
+    *,
+    cleanup_obsolete: bool = True,
+    skip_filenames: Iterable[str] = (),
 ) -> Tuple[int, Tuple[str, ...]]:
     """Download and rewrite client Grafana dashboards into *dashboards_dir*.
 
-    Also deletes leftover Prysm boards (``prysm_small.json``, ``prysm_big.json``)
-    so Grafana stops serving them. File provisioning polls the directory and
-    drops a dashboard only after its JSON file is gone.
+    The download is parsed in memory and the rewritten JSON is written once.
+    Invalid JSON warns and leaves any existing file untouched. Bytes that
+    already match the rewrite are left in place. Also deletes leftover Prysm
+    boards (``prysm_small.json``, ``prysm_big.json``) so Grafana stops serving
+    them, unless *cleanup_obsolete* is false. File provisioning polls the
+    directory and drops a dashboard only after its JSON file is gone.
 
     Args:
         dashboards_dir: Grafana file-provisioning directory.
         clients: Detected ``(client, port)`` pairs.
+        cleanup_obsolete: Delete leftover Prysm boards this run no longer
+            ships. Role refresh passes False so an execution update does not
+            remove another client's dashboard files.
+        skip_filenames: Dashboard filenames already handled by an earlier role
+            in this refresh (Lodestar BN and VC share one file).
 
     Returns:
-        Count of dashboard files written, and obsolete filenames removed.
+        Count of dashboard files whose bytes changed, and obsolete filenames
+        removed. A file left unchanged is not counted.
 
     Raises:
         PermissionError: When the provisioning directory is not writable.
     """
+    skip = set(skip_filenames)
     specs = dashboards_for(clients)
     written = 0
     for spec in specs:
+        if spec.filename in skip:
+            continue
         url = spec.url or grafana_download_url(spec.grafana_id or 0)
         dest = dashboards_dir / spec.filename
         try:
-            download_grafana_dashboard(dest, url)
-            raw = read_privileged_text(dest)
-            if not raw:
+            # Parse before touching disk so an HTML 200 (captive portal, proxy)
+            # cannot replace a working board.
+            payload = json.loads(fetch_grafana_dashboard(url))
+            rendered = json.dumps(rewrite_dashboard(payload, spec), indent=2) + "\n"
+            if read_privileged_text(dest) == rendered:
                 continue
-            payload = json.loads(raw)
-            write_privileged_file(
-                dest,
-                json.dumps(rewrite_dashboard(payload, spec), indent=2) + "\n",
-            )
+            replace_privileged_file(dest, rendered)
             written += 1
         except PermissionError:
             raise
         except Exception as exc:  # noqa: BLE001 — one bad dashboard must not abort the rest
             print(f"Warning: client dashboard {spec.filename} failed: {exc}", file=sys.stderr)
-    removed = remove_obsolete_dashboards(dashboards_dir, keep=(spec.filename for spec in specs))
-    for name in removed:
-        print(f"Removed obsolete Grafana dashboard {name}", file=sys.stderr)
+    removed: Tuple[str, ...] = ()
+    if cleanup_obsolete:
+        removed = remove_obsolete_dashboards(dashboards_dir, keep=(spec.filename for spec in specs))
+        for name in removed:
+            print(f"Removed obsolete Grafana dashboard {name}", file=sys.stderr)
     return written, removed
+
+
+def _catalog_for_role(role: str) -> Tuple[ClientScrape, ...]:
+    """Return the EL, CL, or VC catalog for *role*.
+
+    Args:
+        role: ``execution``, ``consensus``, or ``validator``.
+
+    Returns:
+        Catalog tuple for that role.
+
+    Raises:
+        ValueError: When *role* is not one of those three.
+    """
+    catalogs = {
+        "execution": _EXECUTION_CLIENTS,
+        "consensus": _CONSENSUS_CLIENTS,
+        "validator": _VALIDATOR_CLIENTS,
+    }
+    try:
+        return catalogs[role]
+    except KeyError:
+        known = ", ".join(CLIENT_ROLES)
+        raise ValueError(f"Unknown client role {role!r}; expected {known}") from None
+
+
+def _unit_for_role(
+    role: str,
+    execution_unit: Path,
+    consensus_unit: Path,
+    validator_unit: Path,
+) -> Path:
+    """Return the systemd unit path for *role*."""
+    units = {
+        "execution": execution_unit,
+        "consensus": consensus_unit,
+        "validator": validator_unit,
+    }
+    return units[role]
+
+
+def _try_restart(unit: str) -> None:
+    """Best-effort ``systemctl try-restart``. A missing unit is ignored."""
+    subprocess.run(
+        ["sudo", "systemctl", "try-restart", unit],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def refresh_client_dashboards(
+    role: str,
+    grafana_dashboards: Path = DEFAULT_GRAFANA_DASHBOARDS,
+    execution_unit: Path = DEFAULT_EXECUTION_UNIT,
+    consensus_unit: Path = DEFAULT_CONSENSUS_UNIT,
+    validator_unit: Path = DEFAULT_VALIDATOR_UNIT,
+    restart: bool = False,
+    already_handled: Optional[Iterable[str]] = None,
+) -> Dict[str, object]:
+    """Re-download Grafana dashboards for the client installed in *role*.
+
+    Used after an execution, consensus, or validator binary update. Other
+    roles' dashboards and Prometheus scrape jobs are left unchanged. No-op
+    when the Grafana provisioning directory is absent (monitoring is not
+    installed) or the role's unit does not match a catalog client. Download
+    and permission failures are warned and returned, not raised, so the
+    client update can continue.
+
+    Args:
+        role: ``execution``, ``consensus``, or ``validator``.
+        grafana_dashboards: Grafana dashboard provisioning directory.
+        execution_unit: Path to ``execution.service``.
+        consensus_unit: Path to ``consensus.service``.
+        validator_unit: Path to ``validator.service``.
+        restart: Restart grafana-server when a dashboard file's bytes change.
+            Identical content is not a write and does not restart Grafana.
+        already_handled: Filenames fetched for an earlier role. Those boards
+            are not downloaded again.
+
+    Returns:
+        Dict with ``role``, ``client`` (catalog key, or empty), ``dashboards``
+        (files written), ``files`` (filenames for this client), ``removed``
+        (always empty; obsolete-board cleanup stays on full provision), and
+        ``skipped`` (``monitoring-absent``, ``no-client``, ``no-dashboards``,
+        or empty).
+
+    Raises:
+        ValueError: When *role* is not one of the three client roles.
+    """
+    catalog = _catalog_for_role(role)
+    result: Dict[str, object] = {
+        "role": role,
+        "client": "",
+        "dashboards": 0,
+        "files": [],
+        "removed": [],
+        "skipped": "",
+    }
+    if not grafana_dashboards.is_dir():
+        result["skipped"] = "monitoring-absent"
+        return result
+    unit = _unit_for_role(role, execution_unit, consensus_unit, validator_unit)
+    try:
+        unit_text = _read_unit(unit) or ""
+    except Exception as exc:  # noqa: BLE001 — refresh must not fail the client update
+        print(f"Warning: Grafana dashboard refresh for {role} failed: {exc}", file=sys.stderr)
+        return result
+    client = _match_client(unit_text, catalog)
+    if client is None:
+        result["skipped"] = "no-client"
+        return result
+    result["client"] = client.key
+    result["files"] = [spec.filename for spec in client.dashboards]
+    if not client.dashboards:
+        result["skipped"] = "no-dashboards"
+        return result
+    try:
+        written, removed = provision_client_dashboards(
+            grafana_dashboards,
+            [(client, client.default_port)],
+            cleanup_obsolete=False,
+            skip_filenames=already_handled or (),
+        )
+    except Exception as exc:  # noqa: BLE001 — refresh must not fail the client update
+        print(
+            f"Warning: Grafana dashboard refresh for {client.key} failed: {exc}",
+            file=sys.stderr,
+        )
+        return result
+    result["dashboards"] = written
+    result["removed"] = list(removed)
+    if restart and written:
+        _try_restart("grafana-server")
+    return result
 
 
 def _read_unit(path: Path) -> Optional[str]:
@@ -871,19 +1031,9 @@ def provision_client_monitoring(
         results["removed"] = list(removed)
 
     if restart and results["scrape"]:
-        subprocess.run(
-            ["sudo", "systemctl", "try-restart", "prometheus"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        _try_restart("prometheus")
     if restart and (results["dashboards"] or removed):
-        subprocess.run(
-            ["sudo", "systemctl", "try-restart", "grafana-server"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        _try_restart("grafana-server")
     return results
 
 
@@ -905,6 +1055,28 @@ def main(argv: Optional[list] = None) -> int:
     provision.add_argument("--consensus-unit", type=Path, default=DEFAULT_CONSENSUS_UNIT)
     provision.add_argument("--validator-unit", type=Path, default=DEFAULT_VALIDATOR_UNIT)
     provision.add_argument("--restart", action="store_true")
+    refresh = sub.add_parser(
+        "refresh-dashboards",
+        help="Re-download Grafana dashboards for one updated EL, CL, or VC",
+    )
+    refresh.add_argument(
+        "--role",
+        action="append",
+        required=True,
+        choices=REFRESH_ROLES,
+        help="Role to refresh. Repeat when one binary serves consensus and validator.",
+    )
+    refresh.add_argument(
+        "--ssv-client",
+        choices=("ssv", "anchor"),
+        default=None,
+        help="SSV board to refresh. Default: the installed client.",
+    )
+    refresh.add_argument("--grafana-dashboards", type=Path, default=DEFAULT_GRAFANA_DASHBOARDS)
+    refresh.add_argument("--execution-unit", type=Path, default=DEFAULT_EXECUTION_UNIT)
+    refresh.add_argument("--consensus-unit", type=Path, default=DEFAULT_CONSENSUS_UNIT)
+    refresh.add_argument("--validator-unit", type=Path, default=DEFAULT_VALIDATOR_UNIT)
+    refresh.add_argument("--restart", action="store_true")
     args = parser.parse_args(argv)
     if args.cmd == "provision":
         results = provision_client_monitoring(
@@ -925,7 +1097,94 @@ def main(argv: Optional[list] = None) -> int:
             f"dashboards_removed={removed}"
         )
         return 0
+    if args.cmd == "refresh-dashboards":
+        # Always exit 0: the client binary update already succeeded.
+        # Several roles share one Grafana restart so a shared binary does not
+        # bounce grafana-server once per role.
+        messages: List[str] = []
+        written = 0
+        handled: set[str] = set()
+        try:
+            for role in args.role:
+                if role == "charon":
+                    from manage.charon_monitoring import refresh_charon_dashboards
+
+                    refreshed = refresh_charon_dashboards(
+                        grafana_dashboards=args.grafana_dashboards,
+                        restart=False,
+                    )
+                elif role == "ssv":
+                    from manage.ssv_monitoring import refresh_ssv_dashboards
+
+                    refreshed = refresh_ssv_dashboards(
+                        grafana_dashboards=args.grafana_dashboards,
+                        client=args.ssv_client,
+                        restart=False,
+                    )
+                else:
+                    refreshed = refresh_client_dashboards(
+                        role=role,
+                        grafana_dashboards=args.grafana_dashboards,
+                        execution_unit=args.execution_unit,
+                        consensus_unit=args.consensus_unit,
+                        validator_unit=args.validator_unit,
+                        restart=False,
+                        already_handled=handled,
+                    )
+                    for name in refreshed.get("files") or []:
+                        if isinstance(name, str):
+                            handled.add(name)
+                written += int(refreshed.get("dashboards") or 0)
+                message = _refresh_message(refreshed)
+                if message:
+                    messages.append(message)
+            if args.restart and written:
+                _try_restart("grafana-server")
+        except Exception as exc:  # noqa: BLE001 — do not fail the client update
+            print(
+                f"Warning: Grafana dashboard refresh failed: {exc}",
+                file=sys.stderr,
+            )
+            return 0
+        for message in messages:
+            print(message)
+        return 0
     return 1
+
+
+def _refresh_label(role: str, client: str) -> str:
+    """Operator-facing subject for a refresh line.
+
+    EL/CL/VC use the role plus the client name (``consensus client Lodestar``).
+    Charon, SSV, and Anchor are a single name so the line does not repeat it.
+    """
+    if role == "charon":
+        return "Charon"
+    if role == "ssv":
+        return "Anchor" if client == "anchor" else "SSV"
+    name = client.split("-", 1)[0]
+    if name:
+        name = name[:1].upper() + name[1:]
+    else:
+        name = role
+    return f"{role} client {name}"
+
+
+def _refresh_message(results: Dict[str, object]) -> str:
+    """Operator line for a role refresh. Empty when nothing was written."""
+    if results.get("skipped"):
+        return ""
+    files = results.get("files") or []
+    if not isinstance(files, list):
+        return ""
+    written = int(results.get("dashboards") or 0)
+    if written <= 0:
+        return ""
+    label = _refresh_label(str(results.get("role") or ""), str(results.get("client") or ""))
+    if written < len(files):
+        return f"Grafana: refreshed {written} of {len(files)} {label} dashboard(s)."
+    listed = ", ".join(str(name) for name in files)
+    return f"Grafana: refreshed {label} dashboard(s): {listed}"
 
 
 if __name__ == "__main__":

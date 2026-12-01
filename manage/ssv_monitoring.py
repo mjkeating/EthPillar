@@ -10,7 +10,6 @@ present — or when monitoring is installed while SSV already exists.
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import subprocess
 import sys
@@ -20,10 +19,9 @@ from typing import Dict, Optional
 from manage.grafana import (
     DEFAULT_DATASOURCES_YML,
     DEFAULT_GRAFANA_DASHBOARDS,
-    download_grafana_dashboard,
     ensure_prometheus_datasource_uid,
-    finalize_grafana_provisioned_file,
     read_privileged_text,
+    write_fetched_grafana_dashboard,
     write_privileged_file,
 )
 
@@ -181,28 +179,12 @@ def provision_ssv_dashboard(
         rewrite_pod: When True, rewrite the ``pod`` template for bare Prometheus.
 
     Returns:
-        True if the dashboard file was written.
+        True if the dashboard file bytes changed.
     """
     dest_name = filename or SSV_DASHBOARD_FILENAME
     dest = dashboards_dir / dest_name
-    download_grafana_dashboard(dest, url or SSV_OPERATIONAL_URL)
-    if rewrite_pod:
-        try:
-            raw = read_privileged_text(dest)
-            if raw is None:
-                raise FileNotFoundError(dest)
-            data = json.loads(raw)
-            rewrite_ssv_dashboard_pod_variable(data)
-            write_privileged_file(dest, json.dumps(data, indent=2) + "\n")
-            finalize_grafana_provisioned_file(dest)
-        except (OSError, json.JSONDecodeError, TypeError, PermissionError) as exc:
-            print(
-                f"Warning: could not rewrite SSV dashboard pod variable: {exc}",
-                file=sys.stderr,
-            )
-    else:
-        finalize_grafana_provisioned_file(dest)
-    return True
+    transform = rewrite_ssv_dashboard_pod_variable if rewrite_pod else None
+    return write_fetched_grafana_dashboard(dest, url or SSV_OPERATIONAL_URL, transform=transform)
 
 
 def provision_ssv_monitoring(
@@ -274,6 +256,64 @@ def provision_ssv_monitoring(
             stderr=subprocess.DEVNULL,
         )
     return results
+
+
+def refresh_ssv_dashboards(
+    grafana_dashboards: Path = DEFAULT_GRAFANA_DASHBOARDS,
+    *,
+    client: Optional[str] = None,
+    restart: bool = False,
+) -> Dict[str, object]:
+    """Re-download the Grafana board for the installed SSV or Anchor client.
+
+    Uses :func:`_ssv_dashboard_for_client` so a Go SSV node refreshes
+    ``ssv_operational.json`` (with the pod-variable rewrite) and an Anchor
+    node refreshes ``anchor_dash.json``. Does not edit Prometheus scrape jobs.
+    No-op when the Grafana provisioning directory is absent. Download failures
+    warn and return.
+
+    Args:
+        grafana_dashboards: Grafana dashboard provisioning directory.
+        client: ``ssv`` or ``anchor``. When omitted, detect the installed client.
+        restart: Restart grafana-server when the dashboard bytes change.
+
+    Returns:
+        Dict with ``role``, ``client``, ``dashboards``, ``files``, ``removed``,
+        and ``skipped``.
+    """
+    url, filename = _ssv_dashboard_for_client(client)
+    slug = "anchor" if filename == ANCHOR_DASHBOARD_FILENAME else "ssv"
+    result: Dict[str, object] = {
+        "role": "ssv",
+        "client": slug,
+        "dashboards": 0,
+        "files": [filename],
+        "removed": [],
+        "skipped": "",
+    }
+    if not grafana_dashboards.is_dir():
+        result["skipped"] = "monitoring-absent"
+        result["files"] = []
+        return result
+    try:
+        changed = provision_ssv_dashboard(
+            grafana_dashboards,
+            url=url,
+            filename=filename,
+            rewrite_pod=filename == SSV_DASHBOARD_FILENAME,
+        )
+    except Exception as exc:  # noqa: BLE001 — refresh must not fail the node update
+        print(f"Warning: Grafana dashboard {filename} failed: {exc}", file=sys.stderr)
+        changed = False
+    result["dashboards"] = 1 if changed else 0
+    if restart and changed:
+        subprocess.run(
+            ["sudo", "systemctl", "try-restart", "grafana-server"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return result
 
 
 def main(argv: Optional[list] = None) -> int:

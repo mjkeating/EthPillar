@@ -110,7 +110,8 @@ function updateClient(){
 	fi
 	RELEASE_DATA=$(PYTHONPATH="${BASE_DIR}" python3 -m deploy.common release_info "$_client_lower" "$_target_tag" "${_network_args[@]}")
 	TAG=$(echo "$RELEASE_DATA" | jq -r .version)
-	
+
+	local _updated=0
 	case "$CLIENT" in
 	  Lighthouse)
 		BINARIES_URL=$(echo "$RELEASE_DATA" | jq -r '.download_urls[0]')
@@ -122,6 +123,7 @@ function updateClient(){
 		test -f /etc/systemd/system/consensus.service && stopConsensusStackForUpdate
 		PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "lighthouse" "$EXEC_PATH" "binary" 0
 		startConsensusStackAfterUpdate
+		_updated=1
 	    ;;
 	  Lodestar)
 		# Bundled Node.js 26 needs libatomic.so.1. Install before replacing a working binary.
@@ -136,6 +138,7 @@ function updateClient(){
 		test -f /etc/systemd/system/consensus.service && stopConsensusStackForUpdate
 		PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "lodestar" "$EXEC_PATH" "binary" 0 --binary-name "lodestar"
 		startConsensusStackAfterUpdate
+		_updated=1
 	    ;;
 	  Teku)
 		# Ensure JDK 25 is available BEFORE touching the running client; abort
@@ -155,6 +158,7 @@ function updateClient(){
 		PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "teku" "$DEST_DIR" "directory" 1
 		promoteTekuEpbsFlags
 		startConsensusStackAfterUpdate
+		_updated=1
 	    ;;
 	  Nimbus)
 		BINARIES_URL=$(echo "$RELEASE_DATA" | jq -r '.download_urls[0]')
@@ -166,6 +170,7 @@ function updateClient(){
 		test -f /etc/systemd/system/consensus.service && stopConsensusStackForUpdate
 		PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "nimbus" "$BN_EXEC_PATH" "binary" 1 --binary-name "nimbus_beacon_node"
 		startConsensusStackAfterUpdate
+		_updated=1
 	    ;;
   	  Prysm)
 		cd "$HOME" || true
@@ -184,6 +189,7 @@ function updateClient(){
 		PYTHONPATH="${BASE_DIR}" python3 -c "from deploy.common import install_system_binary; install_system_binary('$(pwd)/beacon-chain', '${BN_EXEC_PATH}')"
 		PYTHONPATH="${BASE_DIR}" python3 -c "from deploy.common import install_system_binary; install_system_binary('$(pwd)/prysmctl', '${PRYSMCTL_EXEC_PATH}')"
 		startConsensusStackAfterUpdate
+		_updated=1
 	    ;;
 	  Grandine)
 		BINARIES_URL=$(echo "$RELEASE_DATA" | jq -r '.download_urls[0]')
@@ -199,8 +205,18 @@ function updateClient(){
 		# install_system_binary will move and configure the binary at the full exec path
 		PYTHONPATH="${BASE_DIR}" python3 -c "from deploy.common import install_system_binary; install_system_binary('$HOME/grandine', '${EXEC_PATH}')"
 		startConsensusStackAfterUpdate
+		_updated=1
 	    ;;
 	esac
+	if [[ "$_updated" -eq 1 ]]; then
+		# Lighthouse, Lodestar, and Teku use one binary for BN and VC.
+		# Pass both roles so Grafana restarts once. Nimbus and Prysm do not.
+		if consensusUpdateReplacesValidatorBinary; then
+			refreshClientDashboards consensus validator
+		else
+			refreshClientDashboards consensus
+		fi
+	fi
 	true
 }
 

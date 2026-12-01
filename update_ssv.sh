@@ -154,6 +154,21 @@ function updateClient(){
     local _target_tag="${1:-LATEST}"
     local RELEASE_DATA TAG FILENAME EXEC_PATH
     local node_ver="" release_client
+    local _node_updated=0
+    local _node_rc=0
+    local _node_start_attempted=0
+
+    # Start ssv-node when the unit exists. Records _node_rc so updateClient can
+    # exit with that status. A missing unit is not a start failure.
+    _start_ssv_node_if_enabled() {
+        if isSsvEnabled; then
+            sudo systemctl start ssv-node
+            _node_rc=$?
+            _node_start_attempted=1
+            return "$_node_rc"
+        fi
+        return 0
+    }
 
     release_client="$(_releaseClient)"
     info "ℹ️  Resolving ${release_client} release ($_target_tag)…"
@@ -173,15 +188,26 @@ function updateClient(){
     elif [[ "$release_client" == "anchor" ]]; then
         info "ℹ️  Downloading Anchor ($TAG)…"
         isSsvEnabled && sudo systemctl stop ssv-node
-        PYTHONPATH="${BASE_DIR}" python3 -c \
-            "from deploy.ssv import download_and_install_anchor; download_and_install_anchor('${TAG}')"
-        isSsvEnabled && sudo systemctl start ssv-node
+        if PYTHONPATH="${BASE_DIR}" python3 -c \
+            "from deploy.ssv import download_and_install_anchor; download_and_install_anchor('${TAG}')"; then
+            # Not installed: nothing to start. Installed: refresh only after start succeeds.
+            if _start_ssv_node_if_enabled; then
+                _node_updated=1
+            fi
+        else
+            _start_ssv_node_if_enabled || true
+        fi
     else
         info "ℹ️  Building ssvnode from source ($TAG)…"
         isSsvEnabled && sudo systemctl stop ssv-node
-        PYTHONPATH="${BASE_DIR}" python3 -c \
-            "from deploy.ssv import build_ssvnode_from_source; build_ssvnode_from_source('${TAG}')"
-        isSsvEnabled && sudo systemctl start ssv-node
+        if PYTHONPATH="${BASE_DIR}" python3 -c \
+            "from deploy.ssv import build_ssvnode_from_source; build_ssvnode_from_source('${TAG}')"; then
+            if _start_ssv_node_if_enabled; then
+                _node_updated=1
+            fi
+        else
+            _start_ssv_node_if_enabled || true
+        fi
     fi
 
     if isSsvDkgEnabled; then
@@ -204,6 +230,17 @@ function updateClient(){
                 "$FILENAME" "ssv-dkg" "$EXEC_PATH" "binary" 0 --binary-name "ssv-dkg"
             sudo systemctl start ssv-dkg 2>/dev/null || true
         fi
+    fi
+
+    # Node binary changed. ssv-dkg has no Grafana board, and a skipped node
+    # update must not re-download dashboards. Refresh returns 0.
+    if [[ "$_node_updated" -eq 1 ]]; then
+        refreshClientDashboards ssv
+    fi
+    # ssv-dkg above keeps its own status. A failed ssv-node start must still
+    # fail the update; dashboard refresh returns 0 and must not hide it.
+    if [[ "$_node_start_attempted" -eq 1 ]]; then
+        return "$_node_rc"
     fi
 }
 

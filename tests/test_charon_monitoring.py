@@ -72,9 +72,10 @@ def test_provision_dashboard_writes_file(tmp_path: Path):
     dash_dir = tmp_path / "dashboards"
     payload = b'{"uid":"charon_overview","title":"Charon Overview"}'
 
-    def _fake_download(dest: Path, url: str = "") -> None:
+    def _fake_download(dest: Path, url: str = "") -> bool:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(payload)
+        return True
 
     with patch(
         "manage.charon_monitoring.download_charon_overview_dashboard",
@@ -88,10 +89,11 @@ def test_provision_cdvn_dashboard_bundle(tmp_path: Path):
     dash_dir = tmp_path / "dashboards"
     seen: list[str] = []
 
-    def _fake_download(dest: Path, url: str) -> None:
+    def _fake_download(dest: Path, url: str) -> bool:
         dest.parent.mkdir(parents=True, exist_ok=True)
         seen.append(dest.name)
         dest.write_bytes(b'{"uid":"x"}')
+        return True
 
     with patch("manage.charon_monitoring.download_charon_dashboard", side_effect=_fake_download):
         count = provision_cdvn_grafana_dashboards(dash_dir)
@@ -145,3 +147,94 @@ def test_provision_charon_monitoring_permission_error_propagates(tmp_path: Path)
                 datasources_yml=ds,
                 restart=False,
             )
+
+
+def test_refresh_charon_only_existing_cdvn_files(tmp_path: Path, monkeypatch):
+    from manage.charon_monitoring import refresh_charon_dashboards
+
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    (dash / "charon_overview_dashboard.json").write_text('{"title":"old"}\n', encoding="utf-8")
+    (dash / "cluster_dashboard.json").write_text('{"title":"old-cluster"}\n', encoding="utf-8")
+    seen: list[str] = []
+
+    def fake_fetch(url: str) -> bytes:
+        seen.append(url)
+        return b'{"title":"new"}'
+
+    monkeypatch.setattr("manage.grafana.fetch_grafana_dashboard", fake_fetch)
+    result = refresh_charon_dashboards(dash, restart=False)
+    assert result["skipped"] == ""
+    assert result["dashboards"] == 2
+    assert result["files"] == ["charon_overview_dashboard.json", "cluster_dashboard.json"]
+    assert [Path(url).name for url in seen] == result["files"]
+    assert not (dash / "node_overview_dashboard.json").exists()
+    assert not (dash / "logs_dashboard.json").exists()
+    assert '"title": "new"' in (dash / "charon_overview_dashboard.json").read_text(encoding="utf-8")
+
+
+def test_refresh_charon_html_keeps_existing_board(tmp_path: Path, monkeypatch, capsys):
+    from manage.charon_monitoring import refresh_charon_dashboards
+
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    board = dash / "charon_overview_dashboard.json"
+    original = '{"title":"working"}\n'
+    board.write_text(original, encoding="utf-8")
+
+    def html(_url: str) -> bytes:
+        return b"<html>captive portal</html>"
+
+    monkeypatch.setattr("manage.grafana.fetch_grafana_dashboard", html)
+    result = refresh_charon_dashboards(dash)
+    assert result["dashboards"] == 0
+    assert board.read_text(encoding="utf-8") == original
+    assert "charon_overview_dashboard.json" in capsys.readouterr().err
+
+
+def test_refresh_charon_noop_without_monitoring_or_boards(tmp_path: Path, monkeypatch):
+    from manage.charon_monitoring import refresh_charon_dashboards
+
+    def fail_fetch(_url: str) -> bytes:
+        raise AssertionError("must not download")
+
+    monkeypatch.setattr("manage.grafana.fetch_grafana_dashboard", fail_fetch)
+    absent = refresh_charon_dashboards(tmp_path / "missing")
+    assert absent["skipped"] == "monitoring-absent"
+    assert absent["dashboards"] == 0
+
+    empty = tmp_path / "dashboards"
+    empty.mkdir()
+    none = refresh_charon_dashboards(empty)
+    assert none["skipped"] == "no-dashboards"
+    assert none["files"] == []
+
+
+def test_refresh_charon_does_not_touch_scrape_and_skips_identical(tmp_path: Path, monkeypatch):
+    from manage.charon_monitoring import ensure_charon_scrape, refresh_charon_dashboards
+
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    (dash / "charon_overview_dashboard.json").write_text("{}\n", encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def fail_scrape(*_args, **_kwargs):
+        raise AssertionError("refresh must not rewrite prometheus scrape jobs")
+
+    monkeypatch.setattr("manage.charon_monitoring.ensure_charon_scrape", fail_scrape)
+    monkeypatch.setattr(
+        "manage.charon_monitoring.subprocess.run",
+        lambda cmd, **kwargs: calls.append(list(cmd)),
+    )
+    monkeypatch.setattr(
+        "manage.grafana.fetch_grafana_dashboard",
+        lambda _url: b'{"title":"Charon"}',
+    )
+    first = refresh_charon_dashboards(dash, restart=True)
+    assert first["dashboards"] == 1
+    assert calls == [["sudo", "systemctl", "try-restart", "grafana-server"]]
+    calls.clear()
+    second = refresh_charon_dashboards(dash, restart=True)
+    assert second["dashboards"] == 0
+    assert calls == []
+    assert ensure_charon_scrape is not None

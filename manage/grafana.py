@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import urllib.request
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Callable, List, Optional, Union
 
 import requests
 
@@ -410,6 +412,45 @@ def replace_privileged_file(path: Path, data: Union[str, bytes]) -> None:
         raise
     finally:
         staged.unlink(missing_ok=True)
+
+
+def write_fetched_grafana_dashboard(
+    dest: Path,
+    url: str,
+    transform: Optional[Callable[[dict], dict]] = None,
+) -> bool:
+    """Fetch dashboard JSON, optionally transform it, and replace ``dest`` if changed.
+
+    The body is parsed in memory. Invalid JSON warns and leaves ``dest``
+    untouched. Identical rewritten bytes are not written.
+
+    Args:
+        dest: Dashboard file to replace.
+        url: HTTP URL of the dashboard JSON.
+        transform: Optional in-place edit of a JSON object before writing.
+
+    Returns:
+        True when the file bytes changed.
+
+    Raises:
+        PermissionError: When ``dest`` cannot be replaced.
+    """
+    try:
+        payload = json.loads(fetch_grafana_dashboard(url))
+        if transform is not None:
+            if not isinstance(payload, dict):
+                raise ValueError("dashboard JSON is not an object")
+            payload = transform(payload)
+        rendered = json.dumps(payload, indent=2) + "\n"
+    except PermissionError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — bad payload must not clobber dest
+        print(f"Warning: Grafana dashboard {dest.name} failed: {exc}", file=sys.stderr)
+        return False
+    if read_privileged_text(dest) == rendered:
+        return False
+    replace_privileged_file(dest, rendered)
+    return True
 
 
 def download_grafana_dashboard(dest: Path, url: str) -> None:

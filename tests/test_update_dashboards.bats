@@ -126,6 +126,45 @@ EOF
   [ "$roles" = $'consensus\nvalidator' ]
 }
 
+@test "refreshClientDashboards charon and ssv no-op when monitoring is off" {
+  cat > "$BATS_TEST_TMPDIR/python3" <<EOF
+#!/bin/bash
+echo called > "$REFRESH_MARKER"
+exit 99
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/python3"
+  export ETHPILLAR_PYTHON="$BATS_TEST_TMPDIR/python3"
+  run refreshClientDashboards charon
+  [ "$status" -eq 0 ]
+  [ ! -f "$REFRESH_MARKER" ]
+  run refreshClientDashboards ssv
+  [ "$status" -eq 0 ]
+  [ ! -f "$REFRESH_MARKER" ]
+}
+
+@test "charon and ssv updates refresh dashboards only after a successful node replace" {
+  grep -Fq 'refreshClientDashboards charon' update_charon.sh
+  grep -Fq 'return "$_rc"' update_charon.sh
+  awk '
+    /^function updateClient/ { in_fn=1 }
+    in_fn && /^}/ { exit }
+    in_fn && /refreshClientDashboards charon/ { refresh=NR }
+    in_fn && /return "\$_rc"/ { ret=NR }
+    END { exit (refresh && ret && refresh < ret) ? 0 : 1 }
+  ' update_charon.sh
+  grep -Fq 'if [[ "$_node_updated" -eq 1 ]]; then' update_ssv.sh
+  grep -Fq 'refreshClientDashboards ssv' update_ssv.sh
+  # Flag is set only in the Anchor download and Go build arms, not the
+  # already-latest skip or the ssv-dkg block. Refresh is that one guarded call.
+  awk '
+    /^function updateClient/ { in_fn=1 }
+    in_fn && /^}/ { exit }
+    in_fn && /_node_updated=1/ { sets++ }
+    in_fn && /refreshClientDashboards ssv/ { calls++ }
+    END { exit (sets == 2 && calls == 1) ? 0 : 1 }
+  ' update_ssv.sh
+}
+
 @test "ethrex update records systemctl start status before cleanup" {
   awk '
     /^function updateClient/ { in_fn=1 }

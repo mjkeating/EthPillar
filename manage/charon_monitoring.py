@@ -17,9 +17,9 @@ from typing import Dict, Optional
 from manage.grafana import (
     DEFAULT_DATASOURCES_YML,
     DEFAULT_GRAFANA_DASHBOARDS,
-    download_grafana_dashboard,
     ensure_prometheus_datasource_uid,
     read_privileged_text,
+    write_fetched_grafana_dashboard,
     write_privileged_file,
 )
 
@@ -34,6 +34,14 @@ CDVN_DASHBOARDS_BASE = (
 # Same JSON files CDVN Docker Grafana provisions (Overview, Cluster, Node, Logs).
 CDVN_GRAFANA_DASHBOARDS = (
     "charon_overview_dashboard.json",
+    "cluster_dashboard.json",
+    "node_overview_dashboard.json",
+    "logs_dashboard.json",
+)
+CHARON_OVERVIEW_FILENAME = "charon_overview_dashboard.json"
+# Cluster, node, and logs boards are provisioned with the full CDVN bundle.
+# An overview-only install does not have these files; refresh must not create them.
+CHARON_CDVN_EXTRA_DASHBOARDS = (
     "cluster_dashboard.json",
     "node_overview_dashboard.json",
     "logs_dashboard.json",
@@ -120,30 +128,39 @@ def ensure_charon_scrape(prometheus_yml: Path, metrics_port: Optional[int] = Non
     return True
 
 
-def download_charon_dashboard(dest: Path, url: str) -> None:
+def download_charon_dashboard(dest: Path, url: str) -> bool:
     """Download a CDVN/Charon Grafana dashboard JSON to ``dest``.
+
+    Parses the body before replacing ``dest``. Invalid JSON warns and leaves
+    an existing file in place.
 
     Args:
         dest: Local path to write the JSON file.
         url: HTTP URL of the dashboard JSON.
 
+    Returns:
+        True when the file bytes changed.
+
     Raises:
-        RuntimeError: When the download returns an empty body.
+        PermissionError: When ``dest`` cannot be replaced.
     """
-    download_grafana_dashboard(dest, url)
+    return write_fetched_grafana_dashboard(dest, url)
 
 
 def download_charon_overview_dashboard(
     dest: Path,
     url: str = CHARON_OVERVIEW_URL,
-) -> None:
+) -> bool:
     """Download Obol Charon Overview dashboard JSON to ``dest``.
 
     Args:
         dest: Local path to write the JSON file.
         url: Overview dashboard JSON URL (defaults to :data:`CHARON_OVERVIEW_URL`).
+
+    Returns:
+        True when the file bytes changed.
     """
-    download_charon_dashboard(dest, url)
+    return download_charon_dashboard(dest, url)
 
 
 def provision_cdvn_grafana_dashboards(
@@ -159,12 +176,13 @@ def provision_cdvn_grafana_dashboards(
         filenames: Dashboard basenames to fetch (see :data:`CDVN_GRAFANA_DASHBOARDS`).
 
     Returns:
-        Count of dashboard files written.
+        Count of dashboard files whose bytes changed.
     """
     written = 0
+    base = base_url.rstrip("/")
     for name in filenames:
-        download_charon_dashboard(dashboards_dir / name, f"{base_url.rstrip('/')}/{name}")
-        written += 1
+        if download_charon_dashboard(dashboards_dir / name, f"{base}/{name}"):
+            written += 1
     return written
 
 
@@ -179,11 +197,85 @@ def provision_charon_overview_dashboard(
         url: Overview dashboard JSON URL (defaults to :data:`CHARON_OVERVIEW_URL`).
 
     Returns:
-        True if the dashboard file was written.
+        True if the dashboard file bytes changed.
     """
-    dest = dashboards_dir / "charon_overview_dashboard.json"
-    download_charon_overview_dashboard(dest, url=url)
-    return True
+    dest = dashboards_dir / CHARON_OVERVIEW_FILENAME
+    return download_charon_overview_dashboard(dest, url=url)
+
+
+def charon_dashboards_to_refresh(dashboards_dir: Path) -> list[str]:
+    """Return Charon dashboard filenames already present in *dashboards_dir*.
+
+    Overview is included when that file exists. The CDVN cluster, node, and
+    logs boards are included only when those files already exist, so an
+    overview-only install does not gain them on update.
+
+    Args:
+        dashboards_dir: Grafana dashboard provisioning directory.
+
+    Returns:
+        Filenames in overview-then-CDVN order.
+    """
+    names: list[str] = []
+    if (dashboards_dir / CHARON_OVERVIEW_FILENAME).is_file():
+        names.append(CHARON_OVERVIEW_FILENAME)
+    for name in CHARON_CDVN_EXTRA_DASHBOARDS:
+        if (dashboards_dir / name).is_file():
+            names.append(name)
+    return names
+
+
+def refresh_charon_dashboards(
+    grafana_dashboards: Path = DEFAULT_GRAFANA_DASHBOARDS,
+    restart: bool = False,
+) -> Dict[str, object]:
+    """Re-download Charon Grafana dashboards that are already provisioned.
+
+    Does not create boards that are not on disk and does not edit Prometheus
+    scrape jobs. No-op when the Grafana provisioning directory is absent.
+    Download failures warn and return; they do not raise.
+
+    Args:
+        grafana_dashboards: Grafana dashboard provisioning directory.
+        restart: Restart grafana-server when a dashboard file's bytes change.
+
+    Returns:
+        Dict with ``role``, ``client``, ``dashboards`` (files changed),
+        ``files`` (filenames considered), ``removed``, and ``skipped``.
+    """
+    result: Dict[str, object] = {
+        "role": "charon",
+        "client": "charon",
+        "dashboards": 0,
+        "files": [],
+        "removed": [],
+        "skipped": "",
+    }
+    if not grafana_dashboards.is_dir():
+        result["skipped"] = "monitoring-absent"
+        return result
+    names = charon_dashboards_to_refresh(grafana_dashboards)
+    result["files"] = names
+    if not names:
+        result["skipped"] = "no-dashboards"
+        return result
+    written = 0
+    base = CDVN_DASHBOARDS_BASE.rstrip("/")
+    for name in names:
+        try:
+            if write_fetched_grafana_dashboard(grafana_dashboards / name, f"{base}/{name}"):
+                written += 1
+        except Exception as exc:  # noqa: BLE001 — refresh must not fail the Charon update
+            print(f"Warning: Grafana dashboard {name} failed: {exc}", file=sys.stderr)
+    result["dashboards"] = written
+    if restart and written:
+        subprocess.run(
+            ["sudo", "systemctl", "try-restart", "grafana-server"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return result
 
 
 def provision_charon_dashboards(

@@ -43,6 +43,7 @@ DEFAULT_CONSENSUS_UNIT = Path("/etc/systemd/system/consensus.service")
 DEFAULT_VALIDATOR_UNIT = Path("/etc/systemd/system/validator.service")
 
 CLIENT_ROLES = ("execution", "consensus", "validator")
+REFRESH_ROLES = CLIENT_ROLES + ("charon", "ssv")
 
 _BLOCK_BEGIN = "# BEGIN ethpillar client scrape jobs\n"
 _BLOCK_END = "# END ethpillar client scrape jobs\n"
@@ -787,6 +788,7 @@ def provision_client_dashboards(
     clients: Sequence[Tuple[ClientScrape, int]],
     *,
     cleanup_obsolete: bool = True,
+    skip_filenames: Iterable[str] = (),
 ) -> Tuple[int, Tuple[str, ...]]:
     """Download and rewrite client Grafana dashboards into *dashboards_dir*.
 
@@ -803,6 +805,8 @@ def provision_client_dashboards(
         cleanup_obsolete: Delete leftover Prysm boards this run no longer
             ships. Role refresh passes False so an execution update does not
             remove another client's dashboard files.
+        skip_filenames: Dashboard filenames already handled by an earlier role
+            in this refresh (Lodestar BN and VC share one file).
 
     Returns:
         Count of dashboard files whose bytes changed, and obsolete filenames
@@ -811,9 +815,12 @@ def provision_client_dashboards(
     Raises:
         PermissionError: When the provisioning directory is not writable.
     """
+    skip = set(skip_filenames)
     specs = dashboards_for(clients)
     written = 0
     for spec in specs:
+        if spec.filename in skip:
+            continue
         url = spec.url or grafana_download_url(spec.grafana_id or 0)
         dest = dashboards_dir / spec.filename
         try:
@@ -893,6 +900,7 @@ def refresh_client_dashboards(
     consensus_unit: Path = DEFAULT_CONSENSUS_UNIT,
     validator_unit: Path = DEFAULT_VALIDATOR_UNIT,
     restart: bool = False,
+    already_handled: Optional[Iterable[str]] = None,
 ) -> Dict[str, object]:
     """Re-download Grafana dashboards for the client installed in *role*.
 
@@ -911,6 +919,8 @@ def refresh_client_dashboards(
         validator_unit: Path to ``validator.service``.
         restart: Restart grafana-server when a dashboard file's bytes change.
             Identical content is not a write and does not restart Grafana.
+        already_handled: Filenames fetched for an earlier role. Those boards
+            are not downloaded again.
 
     Returns:
         Dict with ``role``, ``client`` (catalog key, or empty), ``dashboards``
@@ -954,6 +964,7 @@ def refresh_client_dashboards(
             grafana_dashboards,
             [(client, client.default_port)],
             cleanup_obsolete=False,
+            skip_filenames=already_handled or (),
         )
     except Exception as exc:  # noqa: BLE001 — refresh must not fail the client update
         print(
@@ -1052,8 +1063,14 @@ def main(argv: Optional[list] = None) -> int:
         "--role",
         action="append",
         required=True,
-        choices=CLIENT_ROLES,
+        choices=REFRESH_ROLES,
         help="Role to refresh. Repeat when one binary serves consensus and validator.",
+    )
+    refresh.add_argument(
+        "--ssv-client",
+        choices=("ssv", "anchor"),
+        default=None,
+        help="SSV board to refresh. Default: the installed client.",
     )
     refresh.add_argument("--grafana-dashboards", type=Path, default=DEFAULT_GRAFANA_DASHBOARDS)
     refresh.add_argument("--execution-unit", type=Path, default=DEFAULT_EXECUTION_UNIT)
@@ -1086,16 +1103,37 @@ def main(argv: Optional[list] = None) -> int:
         # bounce grafana-server once per role.
         messages: List[str] = []
         written = 0
+        handled: set[str] = set()
         try:
             for role in args.role:
-                refreshed = refresh_client_dashboards(
-                    role=role,
-                    grafana_dashboards=args.grafana_dashboards,
-                    execution_unit=args.execution_unit,
-                    consensus_unit=args.consensus_unit,
-                    validator_unit=args.validator_unit,
-                    restart=False,
-                )
+                if role == "charon":
+                    from manage.charon_monitoring import refresh_charon_dashboards
+
+                    refreshed = refresh_charon_dashboards(
+                        grafana_dashboards=args.grafana_dashboards,
+                        restart=False,
+                    )
+                elif role == "ssv":
+                    from manage.ssv_monitoring import refresh_ssv_dashboards
+
+                    refreshed = refresh_ssv_dashboards(
+                        grafana_dashboards=args.grafana_dashboards,
+                        client=args.ssv_client,
+                        restart=False,
+                    )
+                else:
+                    refreshed = refresh_client_dashboards(
+                        role=role,
+                        grafana_dashboards=args.grafana_dashboards,
+                        execution_unit=args.execution_unit,
+                        consensus_unit=args.consensus_unit,
+                        validator_unit=args.validator_unit,
+                        restart=False,
+                        already_handled=handled,
+                    )
+                    for name in refreshed.get("files") or []:
+                        if isinstance(name, str):
+                            handled.add(name)
                 written += int(refreshed.get("dashboards") or 0)
                 message = _refresh_message(refreshed)
                 if message:

@@ -3783,10 +3783,11 @@ consensusUpdateReplacesValidatorBinary() {
     [[ -n "$vc" && "${vc,,}" == "${client,,}" ]]
 }
 
-# Re-download Grafana dashboards for the EL, CL, or VC roles just updated.
-# Pass consensus and validator together when they share a binary so Grafana
-# restarts once. No-op when Prometheus and Grafana provisioning paths are both
-# absent. Download failures warn and return 0 so the client update is not failed.
+# Re-download Grafana dashboards for roles just updated: execution, consensus,
+# validator, charon, or ssv. Pass consensus and validator together when they
+# share a binary so Grafana restarts once. No-op when Prometheus and Grafana
+# provisioning paths are both absent. Download failures warn and return 0 so
+# the client update is not failed.
 # ETHPILLAR_PROMETHEUS_YML and ETHPILLAR_GRAFANA_DASHBOARDS override the
 # production paths (tests).
 refreshClientDashboards() {

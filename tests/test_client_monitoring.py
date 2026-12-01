@@ -856,3 +856,38 @@ def test_shared_lodestar_refresh_writes_one_board_and_restarts_once(tmp_path: Pa
     calls.clear()
     assert main(args) == 0
     assert calls == []
+
+
+def test_lodestar_bn_and_vc_warn_once_for_a_shared_dashboard(tmp_path: Path, monkeypatch, capsys):
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    consensus = tmp_path / "consensus.service"
+    validator = tmp_path / "validator.service"
+    consensus.write_text("ExecStart=/usr/local/bin/lodestar beacon\n", encoding="utf-8")
+    validator.write_text("ExecStart=/usr/local/bin/lodestar validator\n", encoding="utf-8")
+    seen = []
+
+    def blocked(url: str) -> bytes:
+        seen.append(url)
+        raise RuntimeError("blocked")
+
+    monkeypatch.setattr("manage.client_monitoring.fetch_grafana_dashboard", blocked)
+    rc = main(
+        [
+            "refresh-dashboards",
+            "--role",
+            "consensus",
+            "--role",
+            "validator",
+            "--grafana-dashboards",
+            str(dash),
+            "--consensus-unit",
+            str(consensus),
+            "--validator-unit",
+            str(validator),
+        ]
+    )
+    assert rc == 0
+    assert len(seen) == 1
+    assert seen[0].endswith("lodestar_summary.json")
+    assert capsys.readouterr().err.count("lodestar_summary.json") == 1

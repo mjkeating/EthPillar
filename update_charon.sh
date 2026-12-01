@@ -72,8 +72,17 @@ function updateClient(){
 	download_release_asset 0 "$FILENAME" "charon"
 	EXEC_PATH=$(get_systemd_exec_path "/etc/systemd/system/charon.service" "/usr/local/bin/charon")
 	sudo systemctl stop charon
+	local _extract_rc=0
+	local _rc=0
 	PYTHONPATH="${BASE_DIR}" python3 -m deploy.common extract_and_install "$FILENAME" "charon" "$EXEC_PATH" "binary" 0 --binary-name "charon"
+	_extract_rc=$?
 	sudo systemctl start charon
+	_rc=$?
+	# Dashboard refresh must not hide a failed replace or start.
+	if [[ "$_extract_rc" -eq 0 && "$_rc" -eq 0 ]]; then
+		refreshClientDashboards charon
+	fi
+	return "$_rc"
 }
 
 if [[ "${1:-}" == "--auto" ]]; then

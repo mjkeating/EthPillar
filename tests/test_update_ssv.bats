@@ -166,3 +166,54 @@ EOS
     ! grep -q "build_ssvnode" "$COMMAND_LOG"
     ! grep -q "release_info ssv LATEST" "$COMMAND_LOG"
 }
+
+@test "update_ssv --auto exits nonzero when ssv-node fails to start" {
+    cat > "$MOCK_BIN_DIR/ssvnode" <<'EOF'
+#!/bin/bash
+echo "v1.0.0"
+exit 0
+EOF
+    chmod +x "$MOCK_BIN_DIR/ssvnode"
+
+    # The setup mock refuses builds. This update must install, then fail at start.
+    cat > "$MOCK_BIN_DIR/python3" <<EOF
+#!/bin/bash
+echo "python3 \$*" >> "$COMMAND_LOG"
+if [[ "\$*" == *"-m venv"* ]]; then
+  venv_path="\${@: -1}"
+  command -p mkdir -p "\$venv_path/bin"
+  {
+    echo '#!/bin/bash'
+    echo "echo \"pip \\\$*\" >> \"$COMMAND_LOG\""
+    echo 'exit 0'
+  } > "\$venv_path/bin/pip"
+  command -p chmod +x "\$venv_path/bin/pip"
+  command -p cp "$MOCK_BIN_DIR/venv_python3.template" "\$venv_path/bin/python3"
+  command -p chmod +x "\$venv_path/bin/python3"
+  exit 0
+fi
+if [[ "\$*" == *release_info* ]]; then
+  exec "$MOCK_BIN_DIR/venv_python3.template" "\$@"
+fi
+if [[ "\$*" == *"build_ssvnode"* ]]; then
+  exit 0
+fi
+exit 0
+EOF
+    chmod +x "$MOCK_BIN_DIR/python3"
+
+    cat > "$MOCK_BIN_DIR/systemctl" <<EOF
+#!/bin/bash
+echo "systemctl \$*" >> "$COMMAND_LOG"
+if [[ "\$1" == "start" && "\$2" == "ssv-node" ]]; then
+  exit 7
+fi
+exit 0
+EOF
+    chmod +x "$MOCK_BIN_DIR/systemctl"
+
+    run bash ./update_ssv.sh --auto
+    echo "$output"
+    [ "$status" -eq 7 ]
+    ! grep -q "refresh-dashboards" "$COMMAND_LOG"
+}

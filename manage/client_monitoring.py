@@ -1152,6 +1152,24 @@ def main(argv: Optional[list] = None) -> int:
     return 1
 
 
+def _refresh_label(role: str, client: str) -> str:
+    """Operator-facing subject for a refresh line.
+
+    EL/CL/VC use the role plus the client name (``consensus client Lodestar``).
+    Charon, SSV, and Anchor are a single name so the line does not repeat it.
+    """
+    if role == "charon":
+        return "Charon"
+    if role == "ssv":
+        return "Anchor" if client == "anchor" else "SSV"
+    name = client.split("-", 1)[0]
+    if name:
+        name = name[:1].upper() + name[1:]
+    else:
+        name = role
+    return f"{role} client {name}"
+
+
 def _refresh_message(results: Dict[str, object]) -> str:
     """Operator line for a role refresh. Empty when nothing was written."""
     if results.get("skipped"):
@@ -1162,12 +1180,11 @@ def _refresh_message(results: Dict[str, object]) -> str:
     written = int(results.get("dashboards") or 0)
     if written <= 0:
         return ""
-    role = results.get("role") or ""
-    client = results.get("client") or ""
+    label = _refresh_label(str(results.get("role") or ""), str(results.get("client") or ""))
     if written < len(files):
-        return f"Grafana: refreshed {written} of {len(files)} {role} dashboard(s) for {client}."
+        return f"Grafana: refreshed {written} of {len(files)} {label} dashboard(s)."
     listed = ", ".join(str(name) for name in files)
-    return f"Grafana: refreshed {role} client {client} dashboard(s): {listed}"
+    return f"Grafana: refreshed {label} dashboard(s): {listed}"
 
 
 if __name__ == "__main__":

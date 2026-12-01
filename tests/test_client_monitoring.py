@@ -8,6 +8,7 @@ import pytest
 from manage.client_monitoring import (
     DashboardSpec,
     TemplatePin,
+    _refresh_message,
     detect_clients,
     ensure_client_scrapes,
     main,
@@ -612,6 +613,38 @@ def test_refresh_partial_download_keeps_written_boards(tmp_path: Path, monkeypat
     assert "lighthouse_validator_monitor.json failed" in capsys.readouterr().err
 
 
+def test_refresh_message_uses_operator_names():
+    def line(role: str, client: str, filename: str) -> str:
+        return _refresh_message(
+            {
+                "role": role,
+                "client": client,
+                "dashboards": 1,
+                "files": [filename],
+                "skipped": "",
+            }
+        )
+
+    assert line("execution", "reth", "reth_dashboard.json") == (
+        "Grafana: refreshed execution client Reth dashboard(s): reth_dashboard.json"
+    )
+    assert line("consensus", "lodestar-bn", "lodestar_summary.json") == (
+        "Grafana: refreshed consensus client Lodestar dashboard(s): lodestar_summary.json"
+    )
+    assert line("validator", "lighthouse-vc", "lighthouse_validator_client.json") == (
+        "Grafana: refreshed validator client Lighthouse dashboard(s): lighthouse_validator_client.json"
+    )
+    assert line("charon", "charon", "charon_overview_dashboard.json") == (
+        "Grafana: refreshed Charon dashboard(s): charon_overview_dashboard.json"
+    )
+    assert line("ssv", "ssv", "ssv_operational.json") == (
+        "Grafana: refreshed SSV dashboard(s): ssv_operational.json"
+    )
+    assert line("ssv", "anchor", "anchor_dash.json") == (
+        "Grafana: refreshed Anchor dashboard(s): anchor_dash.json"
+    )
+
+
 def test_refresh_cli_prints_success_and_survives_failure(tmp_path: Path, monkeypatch, capsys):
     dash = tmp_path / "dashboards"
     dash.mkdir()
@@ -631,7 +664,7 @@ def test_refresh_cli_prints_success_and_survives_failure(tmp_path: Path, monkeyp
     )
     assert rc == 0
     out = capsys.readouterr().out
-    assert "Grafana: refreshed execution client reth dashboard(s): reth_dashboard.json" in out
+    assert "Grafana: refreshed execution client Reth dashboard(s): reth_dashboard.json" in out
 
     def fail_download(url: str) -> None:
         raise RuntimeError("offline")
@@ -817,9 +850,8 @@ def test_shared_lighthouse_refresh_restarts_grafana_once(tmp_path: Path, monkeyp
     assert (dash / "lighthouse_validator_client.json").is_file()
     assert calls == [["sudo", "systemctl", "try-restart", "grafana-server"]]
     out = capsys.readouterr().out
-    assert "lighthouse-bn" in out
-    assert "lighthouse-vc" in out
-    assert "lighthouse_validator_client.json" in out
+    assert "Grafana: refreshed consensus client Lighthouse dashboard(s):" in out
+    assert "Grafana: refreshed validator client Lighthouse dashboard(s): lighthouse_validator_client.json" in out
 
 
 def test_shared_lodestar_refresh_writes_one_board_and_restarts_once(tmp_path: Path, monkeypatch):

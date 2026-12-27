@@ -30,7 +30,6 @@ from manage.epbs import (
     PRYSM_SUGGESTED_GAS_LIMIT_NOTE,
     TEKU_BOOST_FACTOR_UINT64_MAX,
     TEKU_EPBS_BUILD_FACTOR_ENV,
-    TEKU_SEPOLIA_GAS_FLAG,
     TEKU_EPBS_MIN_VERSION,
     _default_write_data,
     default_auth_data_hex,
@@ -685,8 +684,8 @@ def test_prysm_rejects_hostname_less_builder_url(tmp_path: Path) -> None:
         prepare(fs, apply=True)
 
 
-def test_teku_sepolia_sets_explicit_200m_gas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Teku on Sepolia still needs an explicit 200M gas limit."""
+def test_teku_sepolia_does_not_set_gas_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Teku follows the Sepolia 200M schedule; an explicit limit would override it."""
     monkeypatch.delenv(TEKU_EPBS_BUILD_FACTOR_ENV, raising=False)
     monkeypatch.delenv(EPBS_BUILD_FACTOR_ENV, raising=False)
     fs = _fs(tmp_path)
@@ -712,10 +711,9 @@ def test_teku_sepolia_sets_explicit_200m_gas(tmp_path: Path, monkeypatch: pytest
     )
     plan = prepare(fs, apply=True)
     args = _args(Path(fs.unit_path("validator")).read_text(encoding="utf-8"))
-    assert get_flag_value(args, TEKU_SEPOLIA_GAS_FLAG) == "200000000"
-    assert any("200000000" in w for w in plan.warnings)
-    again = prepare(fs, apply=True)
-    assert not any("sets" in w and "200000000" in w for w in again.warnings)
+    assert has_flag(args, "--builder-urls")
+    assert not has_flag(args, "--validators-builder-registration-default-gas-limit")
+    assert not any("200000000" in w for w in plan.warnings)
 
 
 def test_lodestar_build_factor_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1014,6 +1012,22 @@ def test_lighthouse_prepare_writes_builder_definitions(tmp_path: Path) -> None:
     assert "--builder-proposals" in Path(fs.unit_path("validator")).read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    "network, epoch", [("sepolia", "353024"), ("hoodi", "143616"), ("mainnet", "505600")]
+)
+def test_lighthouse_gas_schedule_warnings(tmp_path: Path, network: str, epoch: str) -> None:
+    """Every scheduled network names its epoch, and warns when the VC overrides it."""
+    fs = _lighthouse_fs(tmp_path, "v9.0.0")
+    _write_lighthouse_stack(fs, network=network)
+    warnings = prepare(fs, apply=False).warnings
+    assert any(f"200000000 at epoch {epoch}" in w for w in warnings)
+    assert not any("overrides that schedule" in w for w in warnings)
+
+    _write_lighthouse_stack(fs, network=network, extra="--builder-proposals --gas-limit=60000000")
+    warnings = prepare(fs, apply=False).warnings
+    assert any("overrides that schedule" in w for w in warnings)
+
+
 def test_lighthouse_prepare_preserves_validator_configs(tmp_path: Path) -> None:
     """Existing per-validator builder config and boost factor survive prepare."""
     import yaml
@@ -1027,7 +1041,6 @@ def test_lighthouse_prepare_preserves_validator_configs(tmp_path: Path) -> None:
     )
     plan = prepare(fs, apply=True)
     assert plan.support == "full"
-    assert not any("200000000" in w for w in plan.warnings)
     data = yaml.safe_load(Path(fs.lighthouse_builders_path).read_text(encoding="utf-8"))
     assert data["builder_boost_factor"] == 120
     assert data["validator_configs"]["0xabc"]["builders"] == []

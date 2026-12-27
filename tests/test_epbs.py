@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -30,8 +32,8 @@ from manage.epbs import (
     PRYSM_SUGGESTED_GAS_LIMIT_NOTE,
     TEKU_BOOST_FACTOR_UINT64_MAX,
     TEKU_EPBS_BUILD_FACTOR_ENV,
-    TEKU_SEPOLIA_GAS_FLAG,
     TEKU_EPBS_MIN_VERSION,
+    TEKU_GAS_FLAG,
     _default_write_data,
     default_auth_data_hex,
     map_epbs_build_factor,
@@ -685,8 +687,8 @@ def test_prysm_rejects_hostname_less_builder_url(tmp_path: Path) -> None:
         prepare(fs, apply=True)
 
 
-def test_teku_sepolia_sets_explicit_200m_gas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Teku on Sepolia still needs an explicit 200M gas limit."""
+def test_teku_sepolia_does_not_set_gas_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Teku follows the Sepolia 200M schedule; an explicit limit would override it."""
     monkeypatch.delenv(TEKU_EPBS_BUILD_FACTOR_ENV, raising=False)
     monkeypatch.delenv(EPBS_BUILD_FACTOR_ENV, raising=False)
     fs = _fs(tmp_path)
@@ -712,10 +714,25 @@ def test_teku_sepolia_sets_explicit_200m_gas(tmp_path: Path, monkeypatch: pytest
     )
     plan = prepare(fs, apply=True)
     args = _args(Path(fs.unit_path("validator")).read_text(encoding="utf-8"))
-    assert get_flag_value(args, TEKU_SEPOLIA_GAS_FLAG) == "200000000"
-    assert any("200000000" in w for w in plan.warnings)
-    again = prepare(fs, apply=True)
-    assert not any("sets" in w and "200000000" in w for w in again.warnings)
+    assert has_flag(args, "--builder-urls")
+    assert not has_flag(args, TEKU_GAS_FLAG)
+    assert not any("200000000" in w for w in plan.warnings)
+
+    # A limit that is already on the unit is kept, with a warning.
+    _write(
+        fs,
+        "validator",
+        generate_teku_vc_service(
+            "sepolia",
+            "ep",
+            "--beacon-node-api-endpoint=http://127.0.0.1:5052",
+            extra_parameters=f"{TEKU_GAS_FLAG}=60000000",
+        ),
+    )
+    plan = prepare(fs, apply=True)
+    args = _args(Path(fs.unit_path("validator")).read_text(encoding="utf-8"))
+    assert get_flag_value(args, TEKU_GAS_FLAG) == "60000000"
+    assert any("overrides the network's gas-limit schedule" in w for w in plan.warnings)
 
 
 def test_lodestar_build_factor_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -746,6 +763,59 @@ def test_lodestar_build_factor_selection(tmp_path: Path, monkeypatch: pytest.Mon
     args = _args(Path(fs.unit_path("validator")).read_text(encoding="utf-8"))
     assert get_flag_value(args, "--builder.selection") == "executionalways"
     assert not has_flag(args, "--builder.boostFactor")
+
+
+@pytest.mark.parametrize("extra, warned", [("--defaultGasLimit=60000000", True), ("", False)])
+def test_lodestar_warns_about_gas_limit_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: str, warned: bool
+) -> None:
+    """An explicit Lodestar gas limit is kept, with a warning."""
+    monkeypatch.delenv(EPBS_BUILD_FACTOR_ENV, raising=False)
+    fs = _fs(tmp_path)
+    fs.run_help = lambda _argv: "--builder.urls --builder.minBid\n"
+    _write(fs, "mevboost", generate_mevboost_service("mainnet", "0.006", RELAYS))
+    _write(
+        fs,
+        "validator",
+        generate_lodestar_vc_service(
+            "mainnet",
+            "ep",
+            "--beaconNodes=http://127.0.0.1:5052",
+            extra_parameters=f"--builder {extra}".strip(),
+        ),
+    )
+    plan = prepare(fs, apply=True)
+    args = _args(Path(fs.unit_path("validator")).read_text(encoding="utf-8"))
+    assert has_flag(args, "--defaultGasLimit") is warned
+    assert any("gas-limit schedule" in w for w in plan.warnings) is warned
+
+
+def test_prysm_warns_about_settings_file_gas_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gas_limit in the settings file overrides the schedule on v7.2.1+."""
+    monkeypatch.delenv(EPBS_BUILD_FACTOR_ENV, raising=False)
+    fs = _fs(tmp_path)
+    _prysm_version(fs)
+    _write(fs, "mevboost", generate_mevboost_service("mainnet", "0.006", RELAYS))
+    _write(
+        fs,
+        "validator",
+        generate_prysm_vc_service(
+            "mainnet",
+            "ep",
+            "--beacon-rest-api-provider=http://127.0.0.1:5052",
+            fee_parameters=f"--suggested-fee-recipient={FEE}",
+            extra_parameters=f"--proposer-settings-file={fs.prysm_settings_path}",
+        ),
+    )
+    settings = {"version": 2, "default_config": {"fee_recipient": FEE, "gas_limit": "60000000"}}
+    Path(fs.prysm_settings_path).write_text(json.dumps(settings), encoding="utf-8")
+    assert any("settings file sets gas_limit" in w for w in prepare(fs).warnings)
+
+    del settings["default_config"]["gas_limit"]
+    Path(fs.prysm_settings_path).write_text(json.dumps(settings), encoding="utf-8")
+    assert not any("settings file sets gas_limit" in w for w in prepare(fs).warnings)
 
 
 def test_eth_min_bid_to_gwei() -> None:
@@ -1014,6 +1084,73 @@ def test_lighthouse_prepare_writes_builder_definitions(tmp_path: Path) -> None:
     assert "--builder-proposals" in Path(fs.unit_path("validator")).read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    "network, epoch", [("sepolia", "353024"), ("hoodi", "143616"), ("mainnet", "505600")]
+)
+def test_lighthouse_gas_schedule_warnings(tmp_path: Path, network: str, epoch: str) -> None:
+    """Every scheduled network names its epoch, and warns when the VC overrides it."""
+    fs = _lighthouse_fs(tmp_path, "v9.0.0")
+    _write_lighthouse_stack(fs, network=network)
+    warnings = prepare(fs, apply=False).warnings
+    assert any(f"200000000 at epoch {epoch}" in w for w in warnings)
+    assert not any("overrides that schedule" in w for w in warnings)
+
+    _write_lighthouse_stack(fs, network=network, extra="--builder-proposals --gas-limit=60000000")
+    warnings = prepare(fs, apply=False).warnings
+    assert any("overrides that schedule" in w for w in warnings)
+
+
+def test_lighthouse_unreadable_files_are_not_treated_as_missing(tmp_path: Path) -> None:
+    """A 0600 file is reported instead of being ignored or overwritten."""
+    fs = _lighthouse_fs(tmp_path, "v9.0.0")
+    _write_lighthouse_stack(fs)
+    definitions = tmp_path / "validator_definitions.yml"
+    definitions.write_text("- gas_limit: 60000000\n", encoding="utf-8")
+    unreadable = {str(definitions)}
+    real_read = fs.read_text
+    fs.read_text = lambda p: None if p in unreadable else real_read(p)
+    warnings = prepare(fs, apply=False).warnings
+    assert any("Could not read" in w for w in warnings)
+    assert not any("follows GAS_LIMIT_SCHEDULE" in w for w in warnings)
+
+    builders = Path(fs.lighthouse_builders_path)
+    builders.write_text("builder_boost_factor: 120\n", encoding="utf-8")
+    unreadable.add(str(builders))
+    with pytest.raises(EpbsError, match="Cannot read"):
+        prepare(fs, apply=True)
+    assert builders.read_text(encoding="utf-8") == "builder_boost_factor: 120\n"
+
+
+@pytest.mark.parametrize("sudo_rc, refused", [(1, True), (0, False)])
+def test_closed_directory_is_not_treated_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sudo_rc: int, refused: bool
+) -> None:
+    """Without sudo, a file in a closed directory may exist; with sudo it is known."""
+    fs = _lighthouse_fs(tmp_path, "v9.0.0")
+    _write_lighthouse_stack(fs)
+    builders = fs.lighthouse_builders_path
+    real_stat = os.stat
+
+    def closed_stat(path, *args, **kwargs):
+        if str(path) == builders:
+            raise PermissionError(path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr("manage.epbs.os.stat", closed_stat)
+    monkeypatch.setattr(
+        "manage.epbs.subprocess.run",
+        lambda argv, **_kwargs: subprocess.CompletedProcess(argv, sudo_rc),
+    )
+    real_read = fs.read_text
+    fs.read_text = lambda path: None if path == builders else real_read(path)
+    fs.exists = lambda path: path != builders and Path(path).is_file()
+    if refused:
+        with pytest.raises(EpbsError, match="Cannot read"):
+            prepare(fs, apply=False)
+    else:
+        prepare(fs, apply=False)
+
+
 def test_lighthouse_prepare_preserves_validator_configs(tmp_path: Path) -> None:
     """Existing per-validator builder config and boost factor survive prepare."""
     import yaml
@@ -1027,7 +1164,6 @@ def test_lighthouse_prepare_preserves_validator_configs(tmp_path: Path) -> None:
     )
     plan = prepare(fs, apply=True)
     assert plan.support == "full"
-    assert not any("200000000" in w for w in plan.warnings)
     data = yaml.safe_load(Path(fs.lighthouse_builders_path).read_text(encoding="utf-8"))
     assert data["builder_boost_factor"] == 120
     assert data["validator_configs"]["0xabc"]["builders"] == []
@@ -1291,6 +1427,26 @@ def test_nimbus_sepolia_sets_explicit_200m_gas(
     prepare(preset, apply=True)
     preset_args = _args(Path(preset.unit_path("validator")).read_text(encoding="utf-8"))
     assert get_flag_value(preset_args, "--suggested-gas-limit") == "45000000"
+
+
+@pytest.mark.parametrize("network", ["hoodi", "mainnet"])
+def test_nimbus_warns_about_gas_limit_off_sepolia(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network: str
+) -> None:
+    """Nimbus ignores the schedule, so prepare warns without writing the flag."""
+    monkeypatch.delenv(EPBS_BUILD_FACTOR_ENV, raising=False)
+    fs = _fs(tmp_path)
+    _nimbus_stack(fs, network=network)
+    plan = prepare(fs, apply=True)
+    vc_args = _args(Path(fs.unit_path("validator")).read_text(encoding="utf-8"))
+    assert not has_flag(vc_args, NIMBUS_SUGGESTED_GAS_FLAG)
+    assert any("does not read GAS_LIMIT_SCHEDULE" in w for w in plan.warnings)
+
+    _nimbus_stack(
+        fs, network=network, vc_extra="--payload-builder=true --suggested-gas-limit=200000000"
+    )
+    plan = prepare(fs, apply=True)
+    assert not any("does not read GAS_LIMIT_SCHEDULE" in w for w in plan.warnings)
 
 
 def test_nimbus_rejects_hostname_less_builder_url(tmp_path: Path) -> None:

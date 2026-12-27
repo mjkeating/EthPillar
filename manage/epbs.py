@@ -145,6 +145,8 @@ TEKU_BOOST_FACTOR_UINT64_MAX = BOOST_FACTOR_UINT64_MAX
 # for Teku. Neither is a TUI setting; unset omits the flag when builders are on.
 EPBS_BUILD_FACTOR_ENV = "EPBS_BUILD_FACTOR"
 TEKU_EPBS_BUILD_FACTOR_ENV = "TEKU_EPBS_BUILD_FACTOR"
+LODESTAR_GAS_FLAG = "--defaultGasLimit"
+TEKU_GAS_FLAG = "--validators-builder-registration-default-gas-limit"
 MIGRATION_FORMAT = "ethpillar.epbs-migration"
 MIGRATION_VERSION = 1
 MIGRATION_EXTENSION = ".ethpillar.epbs-migration"
@@ -228,7 +230,8 @@ BN_BOOL_FLAGS: Dict[str, Tuple[str, ...]] = {
 
 # Prysm before v7.2.1 ships Sepolia Gloas without the upstream 200M schedule.
 # v7.2.1+ includes GAS_LIMIT_SCHEDULE, so EthPillar does not write a Prysm
-# gas limit. Teku 26.11.0+ (the ePBS minimum) has the Sepolia schedule too.
+# gas limit. Teku 26.11.0+ (the ePBS minimum) has the Sepolia schedule too;
+# Hoodi needs 26.11.1 and mainnet needs 26.12.1.
 SEPOLIA_GLOAS_GAS_LIMIT = "200000000"
 SEPOLIA_GAS_LIMIT_NOTE = (
     "Sepolia on Prysm before v7.2.1 defaults the Gloas proposer gas limit to 60M "
@@ -244,12 +247,37 @@ PRYSM_SUGGESTED_GAS_LIMIT_NOTE = (
     "Remove the flag to follow the schedule. The validator warns at startup "
     "when the flag is set."
 )
+PRYSM_SETTINGS_GAS_LIMIT_NOTE = (
+    "The Prysm proposer-settings file sets gas_limit, which overrides the "
+    "network gas-limit schedule from the Gloas fork onward. EthPillar leaves it "
+    "in place; remove it to follow the schedule."
+)
+LODESTAR_GAS_OVERRIDE_NOTE = (
+    f"This Lodestar validator sets {LODESTAR_GAS_FLAG}, which overrides the "
+    "network gas-limit schedule from the Gloas fork onward. EthPillar leaves "
+    "the flag in place; remove it to follow the schedule."
+)
+TEKU_GAS_OVERRIDE_NOTE = (
+    f"This Teku validator sets {TEKU_GAS_FLAG}, which overrides the network's "
+    f"gas-limit schedule ({SEPOLIA_GLOAS_GAS_LIMIT} from Gloas). EthPillar "
+    "leaves the flag in place; remove it to follow the schedule."
+)
 NIMBUS_SEPOLIA_GAS_NOTE = (
     "Sepolia on Nimbus sends proposer-preferences target_gas_limit from "
     f"{NIMBUS_SUGGESTED_GAS_FLAG} (compile-time default 60000000; that path "
     "does not read GAS_LIMIT_SCHEDULE). EthPillar sets "
     f"{NIMBUS_SUGGESTED_GAS_FLAG}={SEPOLIA_GLOAS_GAS_LIMIT} unless that flag "
     "is already present."
+)
+# The flag also sets the gas limit in pre-Gloas MEV-Boost registrations, so
+# prepare (run before the fork) only warns on these networks.
+NIMBUS_GAS_NOTE = (
+    "Nimbus does not read GAS_LIMIT_SCHEDULE. After Gloas it asks for the "
+    f"60000000 default unless {NIMBUS_SUGGESTED_GAS_FLAG} is set. EthPillar does "
+    "not set it here, because it would also change MEV-Boost registrations "
+    "before the fork. Once Gloas is live, add "
+    f"{NIMBUS_SUGGESTED_GAS_FLAG}={SEPOLIA_GLOAS_GAS_LIMIT} to the validator to "
+    "follow the network's schedule."
 )
 LIGHTHOUSE_GAS_NOTE = (
     "{network} Gloas on Lighthouse v{version}+ follows GAS_LIMIT_SCHEDULE "
@@ -312,7 +340,8 @@ SUPPORT_NOTES: Dict[str, str] = {
         "Unset omits the flags (Teku 26.11.0 default 100, was 90). The same "
         "value is written on the builder and p2p flags, matching the old "
         "combined flag. Does not set a gas limit; Teku follows the network's "
-        "200M schedule. EthPillar uses a separate validator "
+        "200M schedule (Sepolia 26.11.0+, Hoodi 26.11.1+, mainnet 26.12.1+). "
+        "EthPillar uses a separate validator "
         "client, so the flags go on validator.service. A unit that still has "
         "--Xbuilder-* is rewritten on prepare, complete, and Teku upgrade. "
         "BN --builder-endpoint stays through prepare; run complete after "
@@ -1644,6 +1673,7 @@ def apply_relays_teku(
     Teku 26.9–26.10 still starts on 26.11.0.
     No gas limit is written: Teku follows the network's schedule, and
     ``--validators-builder-registration-default-gas-limit`` would override it.
+    An existing flag is kept and warned about.
     Pre-Gloas ``--validators-builder-registration-default-enabled`` is kept.
 
     Args:
@@ -1653,7 +1683,7 @@ def apply_relays_teku(
 
     Returns:
         ``(new_unit, warning)``. ``warning`` is set when the factor is
-        invalid or was capped.
+        invalid or was capped, or when the unit overrides the gas schedule.
 
     Raises:
         EpbsError: If no non-sidecar relay URL remains.
@@ -1672,7 +1702,10 @@ def apply_relays_teku(
         args = _upsert_teku_pair(
             args, "--builder-boost-factor", "--p2p-builder-boost-factor", factor
         )
-    return _rebuild_unit(vc_content, args), warning
+    warnings = [warning] if warning else []
+    if has_flag(args, TEKU_GAS_FLAG):
+        warnings.append(TEKU_GAS_OVERRIDE_NOTE)
+    return _rebuild_unit(vc_content, args), ("; ".join(warnings) or None)
 
 
 def _apply_nimbus_boost_flag(args: List[str], raw: str) -> Tuple[List[str], Optional[str]]:
@@ -1754,6 +1787,7 @@ def apply_relays_nimbus(
     ``--builder-boost-factor`` follows :func:`_apply_nimbus_boost_flag`.
     On Sepolia, ``--suggested-gas-limit`` is set to 200000000 when absent
     because proposer preferences copy that flag into ``target_gas_limit``.
+    On Hoodi and mainnet an absent flag is only warned about.
 
     Args:
         vc_content: Current ``validator.service`` text.
@@ -1789,9 +1823,12 @@ def apply_relays_nimbus(
     warnings: List[str] = []
     if warning:
         warnings.append(warning)
-    if relays.network == "sepolia" and not has_flag(args, NIMBUS_SUGGESTED_GAS_FLAG):
-        args = upsert_flag(args, NIMBUS_SUGGESTED_GAS_FLAG, SEPOLIA_GLOAS_GAS_LIMIT)
-        warnings.append(NIMBUS_SEPOLIA_GAS_NOTE)
+    if not has_flag(args, NIMBUS_SUGGESTED_GAS_FLAG):
+        if relays.network == "sepolia":
+            args = upsert_flag(args, NIMBUS_SUGGESTED_GAS_FLAG, SEPOLIA_GLOAS_GAS_LIMIT)
+            warnings.append(NIMBUS_SEPOLIA_GAS_NOTE)
+        elif relays.network in ("hoodi", "mainnet"):
+            warnings.append(NIMBUS_GAS_NOTE)
     return _rebuild_unit(vc_content, args), ("; ".join(warnings) or None)
 
 
@@ -2732,6 +2769,59 @@ def export_migration(
     return path, payload
 
 
+def _may_exist(fs: EpbsFilesystem, path: str) -> bool:
+    """Return True when *path* exists or that cannot be determined.
+
+    ``fs.exists`` is also False when the parent directory is closed to this
+    user and sudo needs a password, so that case counts as existing.
+
+    Args:
+        fs: IO adapter.
+        path: File to look for.
+
+    Returns:
+        False only when the file is known to be missing.
+    """
+    if fs.exists(path):
+        return True
+    try:
+        os.stat(path)
+    except PermissionError:
+        try:
+            sudo = subprocess.run(
+                ["sudo", "-n", "true"], check=False, capture_output=True, timeout=5
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return sudo.returncode != 0
+    except OSError:
+        pass
+    return False
+
+
+def _read_existing_data(fs: EpbsFilesystem, path: str) -> Optional[str]:
+    """Read a settings file that prepare merges into and then overwrites.
+
+    Args:
+        fs: IO adapter.
+        path: JSON or YAML file.
+
+    Returns:
+        File text, or None when the file does not exist.
+
+    Raises:
+        EpbsError: If the file (or its directory) cannot be read. Treating it as
+            missing would replace the operator's settings without a backup.
+    """
+    text = fs.read_text(path)
+    if text is None and _may_exist(fs, path):
+        raise EpbsError(
+            f"Cannot read {path}, so any settings in it would be lost. "
+            "Run 'sudo -v' and try again."
+        )
+    return text
+
+
 def _apply_vc_relays(
     fs: EpbsFilesystem,
     relays: RelaysConfig,
@@ -2788,7 +2878,7 @@ def _apply_vc_relays(
         settings_path = (
             get_flag_value(vc_args, "--proposer-settings-file") or fs.prysm_settings_path
         )
-        existing = fs.read_text(settings_path)
+        existing = _read_existing_data(fs, settings_path)
         factor_raw = resolve_epbs_build_factor(fs, "Prysm")
         new_vc, settings_json, settings_path, factor_warning = apply_relays_prysm(
             vc_content,
@@ -2813,12 +2903,15 @@ def _apply_vc_relays(
             normalize_cli_args(parse_unit(new_vc).exec_args), "--suggested-gas-limit"
         ):
             plan.warnings.append(PRYSM_SUGGESTED_GAS_LIMIT_NOTE)
-        elif not builder_cli and relays.network == "sepolia":
-            try:
-                written = json.loads(settings_json or "{}")
-            except json.JSONDecodeError:
-                written = {}
-            if isinstance(written, dict) and not _prysm_explicit_gas_limit(written):
+        try:
+            written = json.loads(settings_json or "{}")
+        except json.JSONDecodeError:
+            written = {}
+        if isinstance(written, dict):
+            explicit_gas = _prysm_explicit_gas_limit(written)
+            if builder_cli and explicit_gas:
+                plan.warnings.append(PRYSM_SETTINGS_GAS_LIMIT_NOTE)
+            elif not builder_cli and relays.network == "sepolia" and not explicit_gas:
                 plan.warnings.append(SEPOLIA_GAS_LIMIT_NOTE)
         if apply:
             if changed_vc:
@@ -2852,6 +2945,10 @@ def _apply_vc_relays(
             )
             if factor_warning:
                 plan.warnings.append(factor_warning)
+            if has_flag(
+                normalize_cli_args(parse_unit(new_vc).exec_args), LODESTAR_GAS_FLAG
+            ):
+                plan.warnings.append(LODESTAR_GAS_OVERRIDE_NOTE)
             if _write_unit_if_changed(fs, vc_path, vc_content, new_vc, apply):
                 detail = "add --builder --builder.urls --builder.minBid"
                 if factor_raw.strip():
@@ -2884,7 +2981,7 @@ def _apply_vc_relays(
             )
         else:
             builders_path = fs.caplin_builders_path
-            existing = fs.read_text(builders_path)
+            existing = _read_existing_data(fs, builders_path)
             new_json = apply_relays_caplin(relays, existing)
             changed = (existing or "") != new_json
             plan.actions.append(
@@ -3009,15 +3106,23 @@ def _apply_vc_relays(
             builders_path = lighthouse_builders_file(
                 vc_content, fs.lighthouse_builders_path
             )
-            existing = fs.read_text(builders_path)
+            existing = _read_existing_data(fs, builders_path)
             new_yaml = apply_relays_lighthouse(relays, existing)
-            definitions = fs.read_text(
-                os.path.join(os.path.dirname(builders_path), "validator_definitions.yml")
+            definitions_path = os.path.join(
+                os.path.dirname(builders_path), "validator_definitions.yml"
             )
+            definitions = fs.read_text(definitions_path)
             network = (relays.network or "").strip().lower()
             if network in LIGHTHOUSE_GAS_SCHEDULE:
                 if lighthouse_explicit_gas_limit(vc_content, definitions):
                     plan.warnings.append(LIGHTHOUSE_GAS_OVERRIDE_NOTE)
+                elif definitions is None and _may_exist(fs, definitions_path):
+                    # Lighthouse creates this file with mode 0600.
+                    plan.warnings.append(
+                        f"Could not read {definitions_path}, so a per-validator "
+                        "gas_limit that overrides the gas-limit schedule was not "
+                        "checked. Run 'sudo -v' and try again."
+                    )
                 else:
                     version, epoch = LIGHTHOUSE_GAS_SCHEDULE[network]
                     plan.warnings.append(
